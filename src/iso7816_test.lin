@@ -1,4 +1,4 @@
-//! Unit, integration, PIV end-to-end, and concurrency tests for `smartcard`.
+//! Unit, integration, PIV end-to-end, and concurrency tests for `iso7816`.
 
 @file:When(BuildTarget.IS_TEST)
 

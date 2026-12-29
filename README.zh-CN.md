@@ -1,4 +1,4 @@
-# smartcard
+# iso7816
 
 [English](README.md) | 简体中文
 
@@ -27,7 +27,7 @@
 
 ```toml
 [dependencies]
-"lin-community/smartcard" = "0.1.0"
+"lin-community/iso7816" = "0.1.0"
 ```
 
 ## 快速上手
@@ -36,11 +36,11 @@
 
 ```lin
 import bytes
-import smartcard
+import iso7816
 
 // 通过任意 CardTransport 实现连接（例如 PC/SC 后端或测试用 MockCardTransport）
-var session = smartcard.CardSession[smartcard.MockCardTransport].New(
-	smartcard.MockCardTransport.NewPivCard(),
+var session = iso7816.CardSession[iso7816.MockCardTransport].New(
+	iso7816.MockCardTransport.NewPivCard(),
 )
 
 // 1. 解析并校验智能卡 ISO 7816-3 ATR
@@ -63,7 +63,7 @@ let chuid = match session.ReadPivChuid() {
 }
 let _ = chuid.guidHex
 
-let cert = match session.ReadPivCertificate(smartcard.PIV_OBJ_CERT_AUTH) {
+let cert = match session.ReadPivCertificate(iso7816.PIV_OBJ_CERT_AUTH) {
 	.Ok(c) => c
 	.Err(e) => panic e.ToString()
 }
@@ -72,13 +72,13 @@ let _ = cert.summary.subjectCn
 // 4. 执行授权 PIN 校验（内部 PIN 与 APDU 线协议缓冲在返回前自动清零）
 let pin = bytes.FromStringBytes("123456")
 let _ = session.VerifyPivPin(pin.AsSlice())
-smartcard.ZeroizeBytes(pin)
+iso7816.ZeroizeBytes(pin)
 ```
 
 ### 为硬件后端实现 `CardTransport`
 
 ```lin
-import smartcard
+import iso7816
 
 pub trait CardTransport {
 	pub fun Transmit(var self, apdu: Slice[U8]) -> List[U8] ! CardError

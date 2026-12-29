@@ -82,7 +82,7 @@ def CardErrorKind: ToString {
 	}
 }
 
-/// Structured error returned by all fallible operations in `smartcard`.
+/// Structured error returned by all fallible operations in `iso7816`.
 pub struct CardError {
 	pub kind: CardErrorKind
 	pub message: String

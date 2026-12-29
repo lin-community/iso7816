@@ -1,4 +1,4 @@
-# smartcard
+# iso7816
 
 English | [简体中文](README.zh-CN.md)
 
@@ -23,11 +23,11 @@ It deliberately provides **no** card cracking, **no** key or PIN brute-forcing, 
 
 ## Installation
 
-Add `smartcard` to `lin.toml`:
+Add `iso7816` to `lin.toml`:
 
 ```toml
 [dependencies]
-"lin-community/smartcard" = "0.1.0"
+"lin-community/iso7816" = "0.1.0"
 ```
 
 ## Quick Start
@@ -36,11 +36,11 @@ Add `smartcard` to `lin.toml`:
 
 ```lin
 import bytes
-import smartcard
+import iso7816
 
 // Connect via any CardTransport implementation (e.g., PC/SC backend or MockCardTransport)
-var session = smartcard.CardSession[smartcard.MockCardTransport].New(
-	smartcard.MockCardTransport.NewPivCard(),
+var session = iso7816.CardSession[iso7816.MockCardTransport].New(
+	iso7816.MockCardTransport.NewPivCard(),
 )
 
 // 1. Parse and validate the card's ISO 7816-3 ATR
@@ -63,7 +63,7 @@ let chuid = match session.ReadPivChuid() {
 }
 let _ = chuid.guidHex
 
-let cert = match session.ReadPivCertificate(smartcard.PIV_OBJ_CERT_AUTH) {
+let cert = match session.ReadPivCertificate(iso7816.PIV_OBJ_CERT_AUTH) {
 	.Ok(c) => c
 	.Err(e) => panic e.ToString()
 }
@@ -72,13 +72,13 @@ let _ = cert.summary.subjectCn
 // 4. Perform authorized PIN verification (internal PIN & APDU buffers are zeroized)
 let pin = bytes.FromStringBytes("123456")
 let _ = session.VerifyPivPin(pin.AsSlice())
-smartcard.ZeroizeBytes(pin)
+iso7816.ZeroizeBytes(pin)
 ```
 
 ### Implementing `CardTransport` for Hardware Backends
 
 ```lin
-import smartcard
+import iso7816
 
 pub trait CardTransport {
 	pub fun Transmit(var self, apdu: Slice[U8]) -> List[U8] ! CardError
