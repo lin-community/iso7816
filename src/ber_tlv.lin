@@ -1,0 +1,620 @@
+//! Strict ISO 7816-4 / EMV-safe BER-TLV codec with anti-bomb depth and node budgets.
+
+import bytes
+
+/// Strict maximum BER-TLV nesting depth to prevent stack/recursion bombs.
+pub const MAX_TLV_DEPTH: I64 = 16
+
+/// Default maximum total TLV node count per parse call.
+pub const MAX_TLV_NODES: I64 = 4096
+
+/// Default maximum input size in bytes per BER-TLV parse call (1 MiB).
+pub const MAX_TLV_BYTES: I64 = 1048576
+
+/// Resource budgets enforced before descending or allocating during BER-TLV decoding.
+pub struct BerTlvLimits {
+	pub maxDepth: I64 = MAX_TLV_DEPTH
+	pub maxNodes: I64 = MAX_TLV_NODES
+	pub maxBytes: I64 = MAX_TLV_BYTES
+}
+
+def BerTlvLimits {
+	/// Returns default strict BER-TLV decoding budgets (`depth=16`, `nodes=4096`, `bytes=1 MiB`).
+	pub fun Default() -> BerTlvLimits {
+		BerTlvLimits{
+			maxDepth: MAX_TLV_DEPTH
+			maxNodes: MAX_TLV_NODES
+			maxBytes: MAX_TLV_BYTES
+		}
+	}
+}
+
+/// ASN.1 / ISO 7816-4 BER-TLV tag class encoded in bits 8..7 of the first tag byte.
+pub enum TagClass {
+	Universal
+	Application
+	ContextSpecific
+	Private
+}
+
+def TagClass: Eq {
+	/// Returns true when both tag classes match.
+	pub fun Eq(self, other: TagClass) -> Bool {
+		match self {
+			.Universal => match other {
+				.Universal => true
+				_ => false
+			}
+			.Application => match other {
+				.Application => true
+				_ => false
+			}
+			.ContextSpecific => match other {
+				.ContextSpecific => true
+				_ => false
+			}
+			.Private => match other {
+				.Private => true
+				_ => false
+			}
+		}
+	}
+}
+
+def TagClass: ToString {
+	/// Returns the canonical name of this tag class.
+	pub fun ToString(self) -> String {
+		match self {
+			.Universal => "universal"
+			.Application => "application"
+			.ContextSpecific => "context_specific"
+			.Private => "private"
+		}
+	}
+}
+
+/// A decoded or constructed ISO 7816-4 / EMV BER-TLV node.
+///
+/// `tag` stores the encoded tag octets packed big-endian (for example `0x5Fu64`,
+/// `0x5F20u64`, `0x5FC105u64`, `0x7F49u64`), matching EMV and NIST SP 800-73 notation.
+pub struct TlvNode {
+	pub tag: U64
+	pub tagBytes: List[U8]
+	pub tagClass: TagClass
+	pub constructed: Bool
+	pub value: List[U8]
+	pub children: List[TlvNode]
+}
+
+fun DecodeTagClass(firstByte: U8) -> TagClass {
+	let cls = (firstByte >> 6u8) & 0x03u8
+	if cls == 0u8 {
+		return .Universal
+	}
+	if cls == 1u8 {
+		return .Application
+	}
+	if cls == 2u8 {
+		return .ContextSpecific
+	}
+	.Private
+}
+
+/// Encodes a packed ISO 7816-4 / EMV tag integer (1..=4 non-zero big-endian octets) into raw tag bytes.
+pub fun EncodeTagBytes(tag: U64) -> List[U8] ! CardError {
+	if tag == 0u64 || tag > 0xFFFFFFFFu64 {
+		return .Err(CardError.New(.InvalidTlv, "TLV tag out of valid 1..=4 byte range"))
+	}
+	let raw: List[U8] = []
+	if tag > 0xFFFFFFu64 {
+		raw.Push(((tag >> 24u64) & 0xFFu64) as U8)
+		raw.Push(((tag >> 16u64) & 0xFFu64) as U8)
+		raw.Push(((tag >> 8u64) & 0xFFu64) as U8)
+		raw.Push((tag & 0xFFu64) as U8)
+	} else if tag > 0xFFFFu64 {
+		raw.Push(((tag >> 16u64) & 0xFFu64) as U8)
+		raw.Push(((tag >> 8u64) & 0xFFu64) as U8)
+		raw.Push((tag & 0xFFu64) as U8)
+	} else if tag > 0xFFu64 {
+		raw.Push(((tag >> 8u64) & 0xFFu64) as U8)
+		raw.Push((tag & 0xFFu64) as U8)
+	} else {
+		raw.Push(tag as U8)
+	}
+	try ValidateTagBytes(raw.AsSlice(), 0)
+	.Ok(raw)
+}
+
+fun ValidateTagBytes(tb: Slice[U8], offset: I64) -> Unit ! CardError {
+	let n = tb.Len()
+	if n < 1 || n > 4 {
+		return .Err(CardError.At(.InvalidTlv, "BER-TLV tag must be 1..=4 bytes", offset))
+	}
+	let b0 = tb[0]
+	if n == 1 {
+		if (b0 & 0x1Fu8) == 0x1Fu8 {
+			return .Err(CardError.At(.InvalidTlv, "multi-byte BER-TLV tag missing subsequent octets", offset))
+		}
+		if b0 == 0x00u8 || b0 == 0xFFu8 {
+			return .Err(CardError.At(.InvalidTlv, "invalid reserved BER-TLV single-byte tag", offset))
+		}
+		return .Ok(.())
+	}
+	if (b0 & 0x1Fu8) != 0x1Fu8 {
+		return .Err(CardError.At(.InvalidTlv, "multi-byte BER-TLV tag must have low 5 bits set (0x1F)", offset))
+	}
+	// Reject redundant leading zero continuation byte (0x80) and zero tag number (0x00).
+	if tb[1] == 0x80u8 || tb[1] == 0x00u8 {
+		return .Err(CardError.At(.InvalidTlv, "invalid leading zero in multi-byte BER-TLV tag", offset))
+	}
+	var i: I64 = 1
+	for i < n - 1 {
+		if (tb[i] & 0x80u8) == 0u8 {
+			return .Err(CardError.At(.InvalidTlv, "multi-byte BER-TLV tag terminated prematurely", offset + i))
+		}
+		i += 1
+	}
+	if (tb[n - 1] & 0x80u8) != 0u8 {
+		return .Err(CardError.At(.InvalidTlv, "unterminated multi-byte BER-TLV tag", offset + n - 1))
+	}
+	.Ok(.())
+}
+
+def TlvNode {
+	/// Builds a raw-value BER-TLV node whose payload is treated as opaque bytes regardless of bit 6
+	/// (required for NIST SP 800-73 PIV data objects such as `0x30`, `0x34`, `0x35`, `0x70`, `0x71`, `0xFE`).
+	pub fun Raw(tag: U64, value: List[U8]) -> TlvNode ! CardError {
+		let tb = try EncodeTagBytes(tag)
+		.Ok(TlvNode{
+			tag: tag
+			tagBytes: tb
+			tagClass: DecodeTagClass(tb[0])
+			constructed: false
+			value: value
+			children: []
+		})
+	}
+
+	/// Builds a primitive BER-TLV node from a packed tag and raw value bytes.
+	pub fun Primitive(tag: U64, value: List[U8]) -> TlvNode ! CardError {
+		let tb = try EncodeTagBytes(tag)
+		let constructed = (tb[0] & 0x20u8) != 0u8
+		if constructed {
+			return .Err(CardError.New(.InvalidTlv, "primitive TLV node cannot use a constructed tag"))
+		}
+		.Ok(TlvNode{
+			tag: tag
+			tagBytes: tb
+			tagClass: DecodeTagClass(tb[0])
+			constructed: false
+			value: value
+			children: []
+		})
+	}
+
+	/// Builds a constructed BER-TLV node wrapping `children`.
+	pub fun Constructed(tag: U64, children: List[TlvNode]) -> TlvNode ! CardError {
+		let tb = try EncodeTagBytes(tag)
+		let constructed = (tb[0] & 0x20u8) != 0u8
+		if !constructed {
+			return .Err(CardError.New(.InvalidTlv, "constructed TLV node requires bit 6 (0x20) set on tag"))
+		}
+		.Ok(TlvNode{
+			tag: tag
+			tagBytes: tb
+			tagClass: DecodeTagClass(tb[0])
+			constructed: true
+			value: []
+			children: children
+		})
+	}
+
+	/// Finds the first direct child matching `tag`.
+	pub fun FindChild(self, tag: U64) -> ?TlvNode {
+		var i: I64 = 0
+		for i < self.children.Len() {
+			if self.children[i].tag == tag {
+				return .Some(self.children[i])
+			}
+			i += 1
+		}
+		.None
+	}
+
+	/// Recursively finds the first descendant (including `self`) matching `tag`.
+	pub fun FindDescendant(self, tag: U64) -> ?TlvNode {
+		if self.tag == tag {
+			return .Some(self)
+		}
+		FindByTag(self.children, tag)
+	}
+}
+
+/// Depth-first search for the first BER-TLV node matching `tag` in `nodes`.
+pub fun FindByTag(nodes: List[TlvNode], tag: U64) -> ?TlvNode {
+	var i: I64 = 0
+	for i < nodes.Len() {
+		let node = nodes[i]
+		if node.tag == tag {
+			return .Some(node)
+		}
+		if node.constructed && !node.children.IsEmpty() {
+			match FindByTag(node.children, tag) {
+				.Some(found) => {
+					return .Some(found)
+				}
+				.None => {}
+			}
+		}
+		i += 1
+	}
+	.None
+}
+
+/// Collects all BER-TLV nodes matching `tag` in depth-first traversal order.
+pub fun FindAllByTag(nodes: List[TlvNode], tag: U64) -> List[TlvNode] {
+	let out: List[TlvNode] = []
+	CollectByTag(nodes, tag, out)
+	out
+}
+
+fun CollectByTag(nodes: List[TlvNode], tag: U64, out: List[TlvNode]) {
+	var i: I64 = 0
+	for i < nodes.Len() {
+		let node = nodes[i]
+		if node.tag == tag {
+			out.Push(node)
+		}
+		if node.constructed && !node.children.IsEmpty() {
+			CollectByTag(node.children, tag, out)
+		}
+		i += 1
+	}
+}
+
+/// Appends canonical definite-length BER-TLV length octets to `dst`.
+pub fun AppendBerLength(dst: List[U8], length: I64) -> Unit ! CardError {
+	if length < 0 || length > 0x7FFFFFFF {
+		return .Err(CardError.New(.InvalidTlv, "BER-TLV length out of supported definite range"))
+	}
+	if length < 128 {
+		dst.Push(length as U8)
+		return .Ok(.())
+	}
+	if length <= 0xFF {
+		dst.Push(0x81u8)
+		dst.Push(length as U8)
+		return .Ok(.())
+	}
+	if length <= 0xFFFF {
+		dst.Push(0x82u8)
+		bytes.AppendU16Be(dst, length as U16)
+		return .Ok(.())
+	}
+	if length <= 0xFFFFFF {
+		dst.Push(0x83u8)
+		dst.Push(((length >> 16) & 0xFF) as U8)
+		dst.Push(((length >> 8) & 0xFF) as U8)
+		dst.Push((length & 0xFF) as U8)
+		return .Ok(.())
+	}
+	dst.Push(0x84u8)
+	bytes.AppendU32Be(dst, length as U32)
+	.Ok(.())
+}
+
+fun EncodeNodeDepth(node: TlvNode, depth: I64, out: List[U8]) -> Unit ! CardError {
+	if depth > MAX_TLV_DEPTH {
+		return .Err(CardError.New(.LimitExceeded, "BER-TLV encode depth exceeds MAX_TLV_DEPTH"))
+	}
+	let tb = if node.tagBytes.IsEmpty() {
+		try EncodeTagBytes(node.tag)
+	} else {
+		try ValidateTagBytes(node.tagBytes.AsSlice(), 0)
+		node.tagBytes
+	}
+	if node.constructed {
+		let body: List[U8] = []
+		if !node.children.IsEmpty() {
+			var i: I64 = 0
+			for i < node.children.Len() {
+				try EncodeNodeDepth(node.children[i], depth + 1, body)
+				i += 1
+			}
+		} else if !node.value.IsEmpty() {
+			bytes.AppendList(body, node.value)
+		}
+		bytes.AppendList(out, tb)
+		try AppendBerLength(out, body.Len())
+		bytes.AppendList(out, body)
+		return .Ok(.())
+	}
+	bytes.AppendList(out, tb)
+	try AppendBerLength(out, node.value.Len())
+	bytes.AppendList(out, node.value)
+	.Ok(.())
+}
+
+/// Encodes a single `TlvNode` (and any nested children) into definite-length BER-TLV bytes.
+pub fun EncodeBerTlv(node: TlvNode) -> List[U8] ! CardError {
+	let out: List[U8] = []
+	try EncodeNodeDepth(node, 1, out)
+	.Ok(out)
+}
+
+/// Encodes a sequence of sibling `TlvNode`s into concatenated definite-length BER-TLV bytes.
+pub fun EncodeBerTlvList(nodes: List[TlvNode]) -> List[U8] ! CardError {
+	let out: List[U8] = []
+	var i: I64 = 0
+	for i < nodes.Len() {
+		try EncodeNodeDepth(nodes[i], 1, out)
+		i += 1
+	}
+	.Ok(out)
+}
+
+struct TlvCounter {
+	nodes: I64
+}
+
+fun ParseBerTlvRange(
+	data: Slice[U8],
+	start: I64,
+	end: I64,
+	depth: I64,
+	limits: BerTlvLimits,
+	var counter: TlvCounter,
+) -> List[TlvNode] ! CardError {
+	if depth > limits.maxDepth {
+		return .Err(CardError.At(.LimitExceeded, "BER-TLV nesting depth exceeds limit of " + limits.maxDepth.ToString(), start))
+	}
+	let result: List[TlvNode] = []
+	var pos = start
+	for pos < end {
+		counter.nodes += 1
+		if counter.nodes > limits.maxNodes {
+			return .Err(CardError.At(.LimitExceeded, "BER-TLV node count exceeds limit", pos))
+		}
+		let tagStart = pos
+		let b0 = data[pos]
+		if b0 == 0x00u8 || b0 == 0xFFu8 {
+			return .Err(CardError.At(.InvalidTlv, "invalid BER-TLV leading byte (0x00 or 0xFF)", tagStart))
+		}
+		let tagBytes: List[U8] = [b0]
+		var packedTag: U64 = b0 as U64
+		pos += 1
+
+		if (b0 & 0x1Fu8) == 0x1Fu8 {
+			var subCount: I64 = 0
+			for true {
+				if pos >= end {
+					return .Err(CardError.At(.InvalidTlv, "truncated multi-byte BER-TLV tag", tagStart))
+				}
+				let nextByte = data[pos]
+				pos += 1
+				subCount += 1
+				if subCount > 3 {
+					return .Err(CardError.At(.InvalidTlv, "BER-TLV tag exceeds maximum 4 bytes", tagStart))
+				}
+				if subCount == 1 && (nextByte == 0x80u8 || nextByte == 0x00u8) {
+					return .Err(CardError.At(.InvalidTlv, "invalid leading zero in multi-byte BER-TLV tag", pos - 1))
+				}
+				tagBytes.Push(nextByte)
+				packedTag = (packedTag << 8u64) | (nextByte as U64)
+				if (nextByte & 0x80u8) == 0u8 {
+					break
+				}
+			}
+		}
+
+		// Parse definite length (reject indefinite 0x80 and > 4 length octets).
+		if pos >= end {
+			return .Err(CardError.At(.InvalidTlv, "truncated BER-TLV: missing length byte", pos))
+		}
+		let lenFirst = data[pos]
+		pos += 1
+		var valueLen: I64 = 0
+		if (lenFirst & 0x80u8) == 0u8 {
+			valueLen = lenFirst as I64
+		} else {
+			let numBytes = (lenFirst & 0x7Fu8) as I64
+			if numBytes == 0 {
+				return .Err(CardError.At(.InvalidTlv, "indefinite BER-TLV length (0x80) is forbidden", pos - 1))
+			}
+			if numBytes > 4 {
+				return .Err(CardError.At(.InvalidTlv, "oversized BER-TLV length encoding (> 4 length octets)", pos - 1))
+			}
+			if pos + numBytes > end {
+				return .Err(CardError.At(.InvalidTlv, "truncated BER-TLV multi-byte length", pos))
+			}
+			if data[pos] == 0x00u8 {
+				return .Err(CardError.At(.InvalidTlv, "non-minimal BER-TLV length with leading zero byte", pos))
+			}
+			var lAcc: I64 = 0
+			var k: I64 = 0
+			for k < numBytes {
+				lAcc = (lAcc << 8) | (data[pos + k] as I64)
+				k += 1
+			}
+			pos += numBytes
+			if lAcc < 128 {
+				return .Err(CardError.At(.InvalidTlv, "non-minimal BER-TLV long-form length for value < 128", pos - numBytes))
+			}
+			valueLen = lAcc
+		}
+
+		if valueLen < 0 || valueLen > end - pos {
+			return .Err(CardError.At(.InvalidTlv, "truncated BER-TLV value: declared length exceeds input", pos))
+		}
+		let valEnd = pos + valueLen
+		let constructed = (b0 & 0x20u8) != 0u8
+		let tagClass = DecodeTagClass(b0)
+
+		if constructed {
+			let children = try ParseBerTlvRange(data, pos, valEnd, depth + 1, limits, var counter)
+			let rawVal = List[U8].WithCapacity(valueLen)
+			if valueLen > 0 {
+				bytes.AppendSlice(rawVal, data[pos..valEnd])
+			}
+			result.Push(TlvNode{
+				tag: packedTag
+				tagBytes: tagBytes
+				tagClass: tagClass
+				constructed: true
+				value: rawVal
+				children: children
+			})
+		} else {
+			let valCopy = List[U8].WithCapacity(valueLen)
+			if valueLen > 0 {
+				bytes.AppendSlice(valCopy, data[pos..valEnd])
+			}
+			result.Push(TlvNode{
+				tag: packedTag
+				tagBytes: tagBytes
+				tagClass: tagClass
+				constructed: false
+				value: valCopy
+				children: []
+			})
+		}
+		pos = valEnd
+	}
+	.Ok(result)
+}
+
+/// Strictly parses a flat (non-recursive) sequence of BER-TLV objects using custom `limits`.
+///
+/// Unlike `ParseBerTlvWithLimits`, this does not recursively descend into values when tag bit 6 (`0x20`)
+/// is set, matching NIST SP 800-73 PIV `0x53` inner containers (`0x30`, `0x34`, `0x70`, `0x71`, `0xFE`).
+pub fun ParseBerTlvFlatWithLimits(data: Slice[U8], limits: BerTlvLimits) -> List[TlvNode] ! CardError {
+	if limits.maxDepth <= 0 || limits.maxNodes <= 0 || limits.maxBytes <= 0 {
+		return .Err(CardError.New(.InvalidTlv, "BER-TLV limits must be positive"))
+	}
+	if data.Len() > limits.maxBytes {
+		return .Err(CardError.At(.LimitExceeded, "BER-TLV input exceeds maxBytes limit", limits.maxBytes))
+	}
+	let result: List[TlvNode] = []
+	var pos: I64 = 0
+	let end = data.Len()
+	var nodeCount: I64 = 0
+	for pos < end {
+		nodeCount += 1
+		if nodeCount > limits.maxNodes {
+			return .Err(CardError.At(.LimitExceeded, "BER-TLV node count exceeds limit", pos))
+		}
+		let tagStart = pos
+		let b0 = data[pos]
+		if b0 == 0x00u8 || b0 == 0xFFu8 {
+			return .Err(CardError.At(.InvalidTlv, "invalid BER-TLV leading byte (0x00 or 0xFF)", tagStart))
+		}
+		let tagBytes: List[U8] = [b0]
+		var packedTag: U64 = b0 as U64
+		pos += 1
+		if (b0 & 0x1Fu8) == 0x1Fu8 {
+			var subCount: I64 = 0
+			for true {
+				if pos >= end {
+					return .Err(CardError.At(.InvalidTlv, "truncated multi-byte BER-TLV tag", tagStart))
+				}
+				let nextByte = data[pos]
+				pos += 1
+				subCount += 1
+				if subCount > 3 {
+					return .Err(CardError.At(.InvalidTlv, "BER-TLV tag exceeds maximum 4 bytes", tagStart))
+				}
+				if subCount == 1 && (nextByte == 0x80u8 || nextByte == 0x00u8) {
+					return .Err(CardError.At(.InvalidTlv, "invalid leading zero in multi-byte BER-TLV tag", pos - 1))
+				}
+				tagBytes.Push(nextByte)
+				packedTag = (packedTag << 8u64) | (nextByte as U64)
+				if (nextByte & 0x80u8) == 0u8 {
+					break
+				}
+			}
+		}
+		if pos >= end {
+			return .Err(CardError.At(.InvalidTlv, "truncated BER-TLV: missing length byte", pos))
+		}
+		let lenFirst = data[pos]
+		pos += 1
+		var valueLen: I64 = 0
+		if (lenFirst & 0x80u8) == 0u8 {
+			valueLen = lenFirst as I64
+		} else {
+			let numBytes = (lenFirst & 0x7Fu8) as I64
+			if numBytes == 0 {
+				return .Err(CardError.At(.InvalidTlv, "indefinite BER-TLV length (0x80) is forbidden", pos - 1))
+			}
+			if numBytes > 4 {
+				return .Err(CardError.At(.InvalidTlv, "oversized BER-TLV length encoding (> 4 length octets)", pos - 1))
+			}
+			if pos + numBytes > end {
+				return .Err(CardError.At(.InvalidTlv, "truncated BER-TLV multi-byte length", pos))
+			}
+			if data[pos] == 0x00u8 {
+				return .Err(CardError.At(.InvalidTlv, "non-minimal BER-TLV length with leading zero byte", pos))
+			}
+			var lAcc: I64 = 0
+			var k: I64 = 0
+			for k < numBytes {
+				lAcc = (lAcc << 8) | (data[pos + k] as I64)
+				k += 1
+			}
+			pos += numBytes
+			if lAcc < 128 {
+				return .Err(CardError.At(.InvalidTlv, "non-minimal BER-TLV long-form length for value < 128", pos - numBytes))
+			}
+			valueLen = lAcc
+		}
+		if valueLen < 0 || valueLen > end - pos {
+			return .Err(CardError.At(.InvalidTlv, "truncated BER-TLV value: declared length exceeds input", pos))
+		}
+		let valEnd = pos + valueLen
+		let valCopy = List[U8].WithCapacity(valueLen)
+		if valueLen > 0 {
+			bytes.AppendSlice(valCopy, data[pos..valEnd])
+		}
+		result.Push(TlvNode{
+			tag: packedTag
+			tagBytes: tagBytes
+			tagClass: DecodeTagClass(b0)
+			constructed: false
+			value: valCopy
+			children: []
+		})
+		pos = valEnd
+	}
+	.Ok(result)
+}
+
+/// Strictly parses a flat (non-recursive) sequence of BER-TLV objects using default strict budgets.
+pub fun ParseBerTlvFlat(data: Slice[U8]) -> List[TlvNode] ! CardError {
+	ParseBerTlvFlatWithLimits(data, BerTlvLimits.Default())
+}
+
+/// Strictly parses a sequence of BER-TLV objects using custom `limits`.
+pub fun ParseBerTlvWithLimits(data: Slice[U8], limits: BerTlvLimits) -> List[TlvNode] ! CardError {
+	if limits.maxDepth <= 0 || limits.maxNodes <= 0 || limits.maxBytes <= 0 {
+		return .Err(CardError.New(.InvalidTlv, "BER-TLV limits must be positive"))
+	}
+	if data.Len() > limits.maxBytes {
+		return .Err(CardError.At(.LimitExceeded, "BER-TLV input exceeds maxBytes limit", limits.maxBytes))
+	}
+	var counter = TlvCounter{ nodes: 0 }
+	ParseBerTlvRange(data, 0, data.Len(), 1, limits, var counter)
+}
+
+/// Strictly parses a sequence of BER-TLV objects using default strict budgets (`MAX_TLV_DEPTH = 16`).
+pub fun ParseBerTlv(data: Slice[U8]) -> List[TlvNode] ! CardError {
+	ParseBerTlvWithLimits(data, BerTlvLimits.Default())
+}
+
+/// Strictly parses exactly one top-level BER-TLV object, rejecting empty or trailing sibling data.
+pub fun ParseBerTlvSingle(data: Slice[U8]) -> TlvNode ! CardError {
+	let nodes = try ParseBerTlv(data)
+	if nodes.Len() != 1 {
+		return .Err(CardError.New(.InvalidTlv, "expected exactly 1 top-level BER-TLV node, got " + nodes.Len().ToString()))
+	}
+	.Ok(nodes[0])
+}

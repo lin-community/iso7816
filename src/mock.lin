@@ -1,0 +1,481 @@
+//! Deterministic in-memory mock `CardTransport` simulating a compliant PIV smart card
+//! for unit, integration, and adversarial protocol testing.
+
+import asn1
+import bytes
+
+/// Programmable fault-injection mode for testing `CardSession` resilience.
+pub enum MockFaultMode {
+	None
+	InfiniteMoreDataLoop
+	EmptyMoreDataChunk
+	InfiniteWrongLeLoop
+	TruncatedResponse
+	TransportFailure
+}
+
+/// Deterministic mock smart card implementing `CardTransport` with realistic
+/// ISO 7816-3/4 and PIV (NIST SP 800-73) behavior.
+pub struct MockCardTransport {
+	pub atrBytes: List[U8]
+	pub expectedPinPadded: List[U8]
+	pub initialRetries: I64
+	pub retriesLeft: I64
+	pub pinVerified: Bool
+	pub pivSelected: Bool
+	pub requirePinForPrintedInfo: Bool
+	pub maxChunkSize: I64
+	pub triggerWrongLeOnce: Bool
+	pub faultMode: MockFaultMode
+	pub binaryFile: List[U8]
+	pub getDataTag: U16
+	pub getDataValue: List[U8]
+	pub chuidObject: List[U8]
+	pub printedInfoObject: List[U8]
+	pub authCertObject: List[U8]
+	pub transmittedCount: I64
+	pub resetCount: I64
+	pendingResponse: List[U8]
+	pendingOffset: I64
+	wrongLeFired: Bool
+}
+
+/// Builds a deterministic, valid ISO 7816-3 ATR advertising `T=0` and `T=1` with valid TCK XOR checksum.
+pub fun DefaultMockPivAtr() -> List[U8] {
+	// TS=0x3B (direct), T0=0xF8 (TA1,TB1,TC1,TD1 present; 8 historical bytes)
+	// TA1=0x13, TB1=0x00, TC1=0x00, TD1=0x81 (TD2 present, T=1)
+	// TD2=0x31 (TA3,TB3 present, T=1), TA3=0xFE, TB3=0x45
+	// Historical (8 bytes): "PIV-MOCK"
+	let prefix: List[U8] = [
+		0x3Bu8, 0xF8u8, 0x13u8, 0x00u8, 0x00u8, 0x81u8, 0x31u8, 0xFEu8, 0x45u8, b'P', b'I', b'V',
+		b'-', b'M', b'O', b'C', b'K',
+	]
+	let tck = match ComputeAtrTck(prefix.AsSlice()) {
+		.Ok(v) => v
+		.Err(_) => 0u8
+	}
+	prefix.Push(tck)
+	prefix
+}
+
+fun BuildMockSpkiDer() -> List[U8] {
+	let ecOid = match asn1.EncodeOidTlv(asn1.OID_EC_PUBLIC_KEY) {
+		.Ok(v) => v
+		.Err(e) => panic ("mock ec oid: " + e.ToString())
+	}
+	let curveOid = match asn1.EncodeOidTlv(asn1.OID_SECP256R1) {
+		.Ok(v) => v
+		.Err(e) => panic ("mock curve oid: " + e.ToString())
+	}
+	let algBody: List[U8] = []
+	bytes.AppendList(algBody, ecOid)
+	bytes.AppendList(algBody, curveOid)
+	let algSeq = asn1.EncodeSequence(algBody.AsSlice())
+
+	let pubRaw = List[U8].WithCapacity(65)
+	pubRaw.Push(0x04u8)
+	var i: I64 = 0
+	for i < 64 {
+		pubRaw.Push((i * 11 + 7 & 0xFF) as U8)
+		i += 1
+	}
+	let pubBits = asn1.EncodeBitString(pubRaw.AsSlice(), 0u8)
+
+	let body: List[U8] = []
+	bytes.AppendList(body, algSeq)
+	bytes.AppendList(body, pubBits)
+	asn1.EncodeSequence(body.AsSlice())
+}
+
+/// Builds a deterministic DER-encoded X.509 v3 PIV authentication test certificate using `asn1`.
+pub fun BuildMockPivCertDer(subjectCn: String) -> List[U8] {
+	let spki = BuildMockSpkiDer()
+	let serial: List[U8] = [0x01u8, 0x23u8, 0x45u8, 0x67u8, 0x89u8]
+	let sans: List[String] = ["piv-user.example.com"]
+	match asn1.BuildSelfSignedCertDer(
+		subjectCn,
+		"Mock PIV Issuing CA",
+		serial.AsSlice(),
+		"260101000000Z",
+		"301231235959Z",
+		spki.AsSlice(),
+		asn1.OID_ECDSA_WITH_SHA256,
+		sans,
+		false,
+		asn1.KEY_USAGE_DIGITAL_SIGNATURE,
+		(tbs: Slice[U8]) => {
+			let sig = List[U8].WithCapacity(64)
+			var k: I64 = 0
+			for k < 64 {
+				sig.Push((k * 13 + tbs.Len() & 0xFF) as U8)
+				k += 1
+			}
+			.Ok(sig)
+		},
+	) {
+		.Ok(der) => der
+		.Err(e) => panic ("mock piv cert: " + e.ToString())
+	}
+}
+
+fun WrapPiv53(innerNodes: List[TlvNode]) -> List[U8] {
+	let innerBytes = match EncodeBerTlvList(innerNodes) {
+		.Ok(v) => v
+		.Err(e) => panic ("mock piv inner tlv: " + e.ToString())
+	}
+	let outer = match TlvNode.Primitive(PIV_TAG_DATA_OBJECT, innerBytes) {
+		.Ok(n) => n
+		.Err(e) => panic ("mock piv 53 node: " + e.ToString())
+	}
+	match EncodeBerTlv(outer) {
+		.Ok(v) => v
+		.Err(e) => panic ("mock piv 53 encode: " + e.ToString())
+	}
+}
+
+fun BuildDefaultChuidObject() -> List[U8] {
+	let fascN: List[U8] = [0xD4u8, 0xE7u8, 0x39u8, 0xDAu8, 0x73u8, 0x9Cu8, 0xEDu8, 0x39u8]
+	let guid: List[U8] = [
+		0x01u8, 0x23u8, 0x45u8, 0x67u8, 0x89u8, 0xABu8, 0xCDu8, 0xEFu8, 0x10u8, 0x32u8, 0x54u8,
+		0x76u8, 0x98u8, 0xBAu8, 0xDCu8, 0xFEu8,
+	]
+	let exp = bytes.FromStringBytes("20301231")
+	let sig: List[U8] = [0x30u8, 0x06u8, 0x02u8, 0x01u8, 0x01u8, 0x02u8, 0x01u8, 0x02u8]
+	let nFascn = match TlvNode.Raw(PIV_CHUID_TAG_FASCN, fascN) {
+		.Ok(n) => n
+		.Err(e) => panic e.ToString()
+	}
+	let nGuid = match TlvNode.Raw(PIV_CHUID_TAG_GUID, guid) {
+		.Ok(n) => n
+		.Err(e) => panic e.ToString()
+	}
+	let nExp = match TlvNode.Raw(PIV_CHUID_TAG_EXPIRATION, exp) {
+		.Ok(n) => n
+		.Err(e) => panic e.ToString()
+	}
+	let nSig = match TlvNode.Raw(PIV_CHUID_TAG_SIGNATURE, sig) {
+		.Ok(n) => n
+		.Err(e) => panic e.ToString()
+	}
+	let nLrc = match TlvNode.Raw(PIV_TAG_ERROR_DETECTION, []) {
+		.Ok(n) => n
+		.Err(e) => panic e.ToString()
+	}
+	WrapPiv53([nFascn, nGuid, nExp, nSig, nLrc])
+}
+
+fun BuildDefaultPrintedInfoObject() -> List[U8] {
+	let nName = match TlvNode.Primitive(PIV_PRINTED_TAG_NAME, bytes.FromStringBytes("Alice Example")) {
+		.Ok(n) => n
+		.Err(e) => panic e.ToString()
+	}
+	let nAff = match TlvNode.Primitive(PIV_PRINTED_TAG_AFFILIATION, bytes.FromStringBytes("Engineering")) {
+		.Ok(n) => n
+		.Err(e) => panic e.ToString()
+	}
+	let nExp = match TlvNode.Primitive(PIV_PRINTED_TAG_EXPIRATION, bytes.FromStringBytes("2030DEC31")) {
+		.Ok(n) => n
+		.Err(e) => panic e.ToString()
+	}
+	let nSerial = match TlvNode.Primitive(PIV_PRINTED_TAG_SERIAL, bytes.FromStringBytes("SN-9001")) {
+		.Ok(n) => n
+		.Err(e) => panic e.ToString()
+	}
+	let nIssuer = match TlvNode.Primitive(PIV_PRINTED_TAG_ISSUER, bytes.FromStringBytes("Lin Community Org")) {
+		.Ok(n) => n
+		.Err(e) => panic e.ToString()
+	}
+	let nLrc = match TlvNode.Raw(PIV_TAG_ERROR_DETECTION, []) {
+		.Ok(n) => n
+		.Err(e) => panic e.ToString()
+	}
+	WrapPiv53([nName, nAff, nExp, nSerial, nIssuer, nLrc])
+}
+
+fun BuildDefaultAuthCertObject() -> List[U8] {
+	let certDer = BuildMockPivCertDer("Alice Example PIV Auth")
+	let nCert = match TlvNode.Raw(PIV_TAG_CERTIFICATE, certDer) {
+		.Ok(n) => n
+		.Err(e) => panic e.ToString()
+	}
+	let nInfo = match TlvNode.Raw(PIV_TAG_CERT_INFO, [0x00u8]) {
+		.Ok(n) => n
+		.Err(e) => panic e.ToString()
+	}
+	let nLrc = match TlvNode.Raw(PIV_TAG_ERROR_DETECTION, []) {
+		.Ok(n) => n
+		.Err(e) => panic e.ToString()
+	}
+	WrapPiv53([nCert, nInfo, nLrc])
+}
+
+fun BuildDefaultBinaryFile() -> List[U8] {
+	let buf = List[U8].WithCapacity(600)
+	var i: I64 = 0
+	for i < 600 {
+		buf.Push((i * 7 + 3 & 0xFF) as U8)
+		i += 1
+	}
+	buf
+}
+
+def MockCardTransport {
+	/// Creates a realistic compliant PIV mock card with PIN `"123456"` (padded with `0xFF` to 8 bytes),
+	/// 3 retries, chunked `0x61xx` certificate responses (`maxChunkSize = 128`), and PIN-protected Printed Info.
+	pub fun NewPivCard() -> MockCardTransport {
+		let pinPadded: List[U8] = [b'1', b'2', b'3', b'4', b'5', b'6', 0xFFu8, 0xFFu8]
+		MockCardTransport{
+			atrBytes: DefaultMockPivAtr()
+			expectedPinPadded: pinPadded
+			initialRetries: 3
+			retriesLeft: 3
+			pinVerified: false
+			pivSelected: false
+			requirePinForPrintedInfo: true
+			maxChunkSize: 128
+			triggerWrongLeOnce: false
+			faultMode: .None
+			binaryFile: BuildDefaultBinaryFile()
+			getDataTag: 0x005Fu16
+			getDataValue: bytes.FromStringBytes("ISO7816-MOCK-DATA")
+			chuidObject: BuildDefaultChuidObject()
+			printedInfoObject: BuildDefaultPrintedInfoObject()
+			authCertObject: BuildDefaultAuthCertObject()
+			transmittedCount: 0
+			resetCount: 0
+			pendingResponse: []
+			pendingOffset: 0
+			wrongLeFired: false
+		}
+	}
+
+	fun RespondWithData(var self, data: List[U8], requestedLe: I64) -> List[U8] {
+		let chunkLimit = if self.maxChunkSize > 0 && self.maxChunkSize < requestedLe {
+			self.maxChunkSize
+		} else {
+			requestedLe
+		}
+		if data.Len() <= chunkLimit {
+			self.pendingResponse = []
+			self.pendingOffset = 0
+			return ResponseApdu.New(data, 0x90u8, 0x00u8).Encode()
+		}
+		let first = bytes.SliceBytes(data, 0, chunkLimit)
+		self.pendingResponse = data
+		self.pendingOffset = chunkLimit
+		let rem = data.Len() - chunkLimit
+		let sw2: U8 = if rem >= 256 { 0x00u8 } else { rem as U8 }
+		ResponseApdu.New(first, 0x61u8, sw2).Encode()
+	}
+
+	fun HandleGetResponse(var self, le: I64) -> List[U8] {
+		if self.pendingOffset >= self.pendingResponse.Len() {
+			return ResponseApdu.New([], 0x69u8, 0x85u8).Encode()
+		}
+		let remTotal = self.pendingResponse.Len() - self.pendingOffset
+		var take = if le <= 0 || le > remTotal {
+			remTotal
+		} else {
+			le
+		}
+		if self.maxChunkSize > 0 && take > self.maxChunkSize {
+			take = self.maxChunkSize
+		}
+		let chunk = bytes.SliceBytes(self.pendingResponse, self.pendingOffset, self.pendingOffset + take)
+		self.pendingOffset += take
+		let afterRem = self.pendingResponse.Len() - self.pendingOffset
+		if afterRem == 0 {
+			self.pendingResponse = []
+			self.pendingOffset = 0
+			return ResponseApdu.New(chunk, 0x90u8, 0x00u8).Encode()
+		}
+		let sw2: U8 = if afterRem >= 256 {
+			0x00u8
+		} else {
+			afterRem as U8
+		}
+		ResponseApdu.New(chunk, 0x61u8, sw2).Encode()
+	}
+
+	fun HandlePivGetData(var self, cmd: CommandApdu) -> List[U8] {
+		if !self.pivSelected {
+			return ResponseApdu.New([], 0x6Au8, 0x82u8).Encode()
+		}
+		if cmd.p1 != 0x3Fu8 || cmd.p2 != 0xFFu8 {
+			return ResponseApdu.New([], 0x6Au8, 0x86u8).Encode()
+		}
+		let tagNode = match ParseBerTlvSingle(cmd.data.AsSlice()) {
+			.Ok(n) => n
+			.Err(_) => {
+				return ResponseApdu.New([], 0x6Au8, 0x80u8).Encode()
+			}
+		}
+		if tagNode.tag != 0x5Cu64 || tagNode.value.IsEmpty() || tagNode.value.Len() > 4 {
+			return ResponseApdu.New([], 0x6Au8, 0x80u8).Encode()
+		}
+		var objId: U64 = 0u64
+		var i: I64 = 0
+		for i < tagNode.value.Len() {
+			objId = (objId << 8u64) | (tagNode.value[i] as U64)
+			i += 1
+		}
+		let reqLe = match cmd.le {
+			.Some(v) => v
+			.None => MAX_SHORT_LE
+		}
+		if objId == PIV_OBJ_CHUID {
+			return self.RespondWithData(self.chuidObject, reqLe)
+		}
+		if objId == PIV_OBJ_PRINTED_INFO {
+			if self.requirePinForPrintedInfo && !self.pinVerified {
+				return ResponseApdu.New([], 0x69u8, 0x82u8).Encode()
+			}
+			return self.RespondWithData(self.printedInfoObject, reqLe)
+		}
+		if objId == PIV_OBJ_CERT_AUTH {
+			return self.RespondWithData(self.authCertObject, reqLe)
+		}
+		ResponseApdu.New([], 0x6Au8, 0x82u8).Encode()
+	}
+}
+
+def MockCardTransport: CardTransport {
+	/// Processes a Command APDU against the simulated compliant PIV smart card.
+	pub fun Transmit(var self, apdu: Slice[U8]) -> List[U8] ! CardError {
+		self.transmittedCount += 1
+		match self.faultMode {
+			.TransportFailure => {
+				return .Err(CardError.Transport("simulated card reader disconnect"))
+			}
+			.TruncatedResponse => {
+				return .Ok([0x90u8])
+			}
+			.InfiniteWrongLeLoop => {
+				return .Ok([0x6Cu8, 0x10u8])
+			}
+			.EmptyMoreDataChunk => {
+				return .Ok([0x61u8, 0x10u8])
+			}
+			.InfiniteMoreDataLoop => {
+				return .Ok([0xAAu8, 0x61u8, 0x10u8])
+			}
+			.None => {}
+		}
+
+		let cmd = try CommandApdu.Decode(apdu)
+
+		// Optional 0x6Cxx WrongLe simulation on first non-GET-RESPONSE command with Le.
+		if self.triggerWrongLeOnce && !self.wrongLeFired && cmd.ins != INS_GET_RESPONSE {
+			self.wrongLeFired = true
+			return .Ok([0x6Cu8, 0x20u8])
+		}
+
+		if cmd.ins == INS_GET_RESPONSE {
+			let le = match cmd.le {
+				.Some(v) => v
+				.None => MAX_SHORT_LE
+			}
+			return .Ok(self.HandleGetResponse(le))
+		}
+
+		// Any new command clears pending GET RESPONSE state.
+		self.pendingResponse = []
+		self.pendingOffset = 0
+
+		if cmd.ins == INS_SELECT && cmd.p1 == 0x04u8 {
+			if bytes.EqualBytes(cmd.data, PivAid()) {
+				self.pivSelected = true
+				let nAid = try TlvNode.Primitive(0x4Fu64, PivAid())
+				let nLabel = try TlvNode.Primitive(0x50u64, bytes.FromStringBytes("PIV-MOCK"))
+				let fci = try TlvNode.Constructed(0x61u64, [nAid, nLabel])
+				let fciBytes = try EncodeBerTlv(fci)
+				return .Ok(ResponseApdu.New(fciBytes, 0x90u8, 0x00u8).Encode())
+			}
+			return .Ok(ResponseApdu.New([], 0x6Au8, 0x82u8).Encode())
+		}
+
+		if cmd.ins == INS_VERIFY {
+			if cmd.p2 != PIV_PIN_REF_APPLICATION {
+				return .Ok(ResponseApdu.New([], 0x6Au8, 0x88u8).Encode())
+			}
+			if cmd.data.IsEmpty() {
+				if self.pinVerified {
+					return .Ok(ResponseApdu.New([], 0x90u8, 0x00u8).Encode())
+				}
+				if self.retriesLeft <= 0 {
+					return .Ok(ResponseApdu.New([], 0x69u8, 0x83u8).Encode())
+				}
+				return .Ok(ResponseApdu.New([], 0x63u8, (0xC0 | (self.retriesLeft & 0x0F)) as U8).Encode())
+			}
+			if self.retriesLeft <= 0 {
+				return .Ok(ResponseApdu.New([], 0x69u8, 0x83u8).Encode())
+			}
+			if bytes.EqualBytes(cmd.data, self.expectedPinPadded) {
+				self.retriesLeft = self.initialRetries
+				self.pinVerified = true
+				return .Ok(ResponseApdu.New([], 0x90u8, 0x00u8).Encode())
+			}
+			self.pinVerified = false
+			self.retriesLeft -= 1
+			if self.retriesLeft <= 0 {
+				return .Ok(ResponseApdu.New([], 0x63u8, 0xC0u8).Encode())
+			}
+			return .Ok(ResponseApdu.New([], 0x63u8, (0xC0 | (self.retriesLeft & 0x0F)) as U8).Encode())
+		}
+
+		if cmd.ins == INS_GET_DATA_ODD {
+			return .Ok(self.HandlePivGetData(cmd))
+		}
+
+		if cmd.ins == INS_GET_DATA {
+			let tag: U16 = ((cmd.p1 as U16) << 8u16) | (cmd.p2 as U16)
+			if tag == self.getDataTag {
+				let reqLe = match cmd.le {
+					.Some(v) => v
+					.None => MAX_SHORT_LE
+				}
+				return .Ok(self.RespondWithData(self.getDataValue, reqLe))
+			}
+			return .Ok(ResponseApdu.New([], 0x6Au8, 0x88u8).Encode())
+		}
+
+		if cmd.ins == INS_READ_BINARY {
+			let offset = (((cmd.p1 & 0x7Fu8) as I64) << 8) | (cmd.p2 as I64)
+			if offset >= self.binaryFile.Len() {
+				return .Ok(ResponseApdu.New([], 0x6Bu8, 0x00u8).Encode())
+			}
+			let reqLe = match cmd.le {
+				.Some(v) => v
+				.None => MAX_SHORT_LE
+			}
+			let avail = self.binaryFile.Len() - offset
+			let take = if reqLe < avail { reqLe } else { avail }
+			let chunk = bytes.SliceBytes(self.binaryFile, offset, offset + take)
+			return .Ok(ResponseApdu.New(chunk, 0x90u8, 0x00u8).Encode())
+		}
+
+		.Ok(ResponseApdu.New([], 0x6Du8, 0x00u8).Encode())
+	}
+
+	/// Returns the mock card's raw ISO 7816-3 ATR bytes.
+	pub fun Atr(self) -> List[U8] ! CardError {
+		match self.faultMode {
+			.TransportFailure => {
+				return .Err(CardError.Transport("simulated ATR read failure"))
+			}
+			_ => {}
+		}
+		.Ok(bytes.CloneBytes(self.atrBytes))
+	}
+
+	/// Resets mock card session state (clears selection, PIN auth, and pending chaining buffers).
+	pub fun Reset(var self) -> Unit ! CardError {
+		self.resetCount += 1
+		self.pivSelected = false
+		self.pinVerified = false
+		self.pendingResponse = []
+		self.pendingOffset = 0
+		self.wrongLeFired = false
+		.Ok(.())
+	}
+}

@@ -1,0 +1,123 @@
+//! Benchmarks for ISO 7816-4 APDU codec, ISO 7816-3 ATR parser, and BER-TLV parser.
+
+@file:When(BuildTarget.IS_TEST)
+
+import bytes
+import std.testing
+
+@Bench
+fun BenchApduEncodeDecode(b: ^testing.Bench) {
+	let aid = PivAid()
+	let extData = List[U8].WithCapacity(280)
+	var i: I64 = 0
+	for i < 280 {
+		extData.Push((i * 7 + 5 & 0xFF) as U8)
+		i += 1
+	}
+	let cmds: List[CommandApdu] = [
+		CommandApdu.New(0x00u8, INS_VERIFY, 0x00u8, PIV_PIN_REF_APPLICATION),
+		CommandApdu.WithLe(0x00u8, INS_READ_BINARY, 0x00u8, 0x00u8, 256),
+		CommandApdu.WithDataAndLe(0x00u8, INS_SELECT, 0x04u8, 0x00u8, aid, 256),
+		CommandApdu.WithDataAndLe(0x00u8, INS_GET_DATA_ODD, 0x3Fu8, 0xFFu8, extData, 1024),
+	]
+	let idx: List[I64] = [0]
+	let sink: List[I64] = [0]
+	b.Iter { =>
+		let pos = idx[0] % 4
+		idx.Set(0, idx[0] + 1)
+		match cmds[pos].Encode() {
+			.Ok(wire) => match CommandApdu.Decode(wire.AsSlice()) {
+				.Ok(dec) => {
+					let v = wire.Len() + dec.data.Len() + (dec.le ?? 0)
+					sink.Set(0, sink[0] + v)
+					b.Keep(v)
+				}
+				.Err(e) => panic ("bench apdu decode: " + e.ToString())
+			}
+			.Err(e) => panic ("bench apdu encode: " + e.ToString())
+		}
+	}
+	b.Keep(sink[0])
+	if sink[0] <= 0 {
+		panic "bench ApduEncodeDecode sink was not consumed"
+	}
+}
+
+@Bench
+fun BenchAtrParse(b: ^testing.Bench) {
+	let atr1 = DefaultMockPivAtr()
+	let atr2: List[U8] = [0x3Bu8, 0x14u8, 0x11u8, b'T', b'E', b'S', b'T']
+	let atr3: List[U8] = [0x3Fu8, 0x04u8, 0x01u8, 0x02u8, 0x03u8, 0x04u8]
+	let atr4: List[U8] = [0x3Bu8, 0x84u8, 0x80u8, 0x01u8, 0x4Du8, 0x4Fu8, 0x43u8, 0x4Bu8]
+	let tck4 = match ComputeAtrTck(atr4.AsSlice()) {
+		.Ok(v) => v
+		.Err(e) => panic e.ToString()
+	}
+	atr4.Push(tck4)
+	let atrs: List[List[U8]] = [atr1, atr2, atr3, atr4]
+	let avgBytes = (atr1.Len() + atr2.Len() + atr3.Len() + atr4.Len()) / 4
+	b.SetBytes(avgBytes)
+	let idx: List[I64] = [0]
+	let sink: List[I64] = [0]
+	b.Iter { =>
+		let pos = idx[0] % 4
+		idx.Set(0, idx[0] + 1)
+		match ParseAtr(atrs[pos].AsSlice()) {
+			.Ok(parsed) => {
+				let v = parsed.interfaceBytes.Len() + parsed.historicalBytes.Len() + parsed.protocols.Len()
+				sink.Set(0, sink[0] + v)
+				b.Keep(v)
+			}
+			.Err(e) => panic ("bench atr parse: " + e.ToString())
+		}
+	}
+	b.Keep(sink[0])
+	if sink[0] <= 0 {
+		panic "bench AtrParse sink was not consumed"
+	}
+}
+
+@Bench
+fun BenchBerTlvParse(b: ^testing.Bench) {
+	let n1 = match TlvNode.Primitive(0x5F20u64, bytes.FromStringBytes("ALICE/EXAMPLE")) {
+		.Ok(n) => n
+		.Err(e) => panic e.ToString()
+	}
+	let certDer = BuildMockPivCertDer("Bench PIV Cert")
+	let n2 = match TlvNode.Primitive(0x5FC105u64, certDer) {
+		.Ok(n) => n
+		.Err(e) => panic e.ToString()
+	}
+	let n3 = match TlvNode.Primitive(0x9F02u64, [0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x10u8, 0x00u8]) {
+		.Ok(n) => n
+		.Err(e) => panic e.ToString()
+	}
+	let inner = match TlvNode.Constructed(0x7F49u64, [n1, n2, n3]) {
+		.Ok(n) => n
+		.Err(e) => panic e.ToString()
+	}
+	let root = match TlvNode.Constructed(0x61u64, [inner]) {
+		.Ok(n) => n
+		.Err(e) => panic e.ToString()
+	}
+	let wire = match EncodeBerTlv(root) {
+		.Ok(v) => v
+		.Err(e) => panic e.ToString()
+	}
+	b.SetBytes(wire.Len())
+	let sink: List[I64] = [0]
+	b.Iter { =>
+		match ParseBerTlvSingle(wire.AsSlice()) {
+			.Ok(doc) => {
+				let v = doc.children.Len() + doc.value.Len()
+				sink.Set(0, sink[0] + v)
+				b.Keep(v)
+			}
+			.Err(e) => panic ("bench ber-tlv parse: " + e.ToString())
+		}
+	}
+	b.Keep(sink[0])
+	if sink[0] <= 0 {
+		panic "bench BerTlvParse sink was not consumed"
+	}
+}

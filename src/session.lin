@@ -1,0 +1,372 @@
+//! High-level compliant ISO 7816-4 smart card session with bounded chaining,
+//! automatic Le retry, chunked READ BINARY, and zeroized PIN verification.
+
+import bytes
+import std.crypto
+
+/// Default maximum `0x61xx` (`GET RESPONSE`) chaining chunks permitted per command.
+pub const DEFAULT_MAX_CHAIN_CHUNKS: I64 = 64
+
+/// Default maximum reassembled response payload size in bytes (256 KiB).
+pub const DEFAULT_MAX_RESPONSE_BYTES: I64 = 262144
+
+/// Default maximum `0x6Cxx` (`WrongLe`) retries permitted per command.
+pub const DEFAULT_MAX_LE_RETRIES: I64 = 2
+
+/// Maximum PIN byte length accepted by `VerifyPin` / `VerifyPinPadded`.
+pub const MAX_PIN_LEN: I64 = 64
+
+/// Configuration bounds for `CardSession` protocol handling.
+pub struct SessionConfig {
+	pub maxChainChunks: I64 = DEFAULT_MAX_CHAIN_CHUNKS
+	pub maxResponseBytes: I64 = DEFAULT_MAX_RESPONSE_BYTES
+	pub maxLeRetries: I64 = DEFAULT_MAX_LE_RETRIES
+	pub useExtendedApdu: Bool = false
+}
+
+def SessionConfig {
+	/// Returns default strict session limits.
+	pub fun Default() -> SessionConfig {
+		SessionConfig{
+			maxChainChunks: DEFAULT_MAX_CHAIN_CHUNKS
+			maxResponseBytes: DEFAULT_MAX_RESPONSE_BYTES
+			maxLeRetries: DEFAULT_MAX_LE_RETRIES
+			useExtendedApdu: false
+		}
+	}
+}
+
+/// Non-destructive PIN verification status returned by `QueryPinStatus`.
+pub enum PinStatus {
+	Verified
+	RetriesRemaining(I64)
+	Blocked
+	SecurityStatusNotSatisfied
+}
+
+def PinStatus: ToString {
+	/// Formats the PIN status for diagnostics.
+	pub fun ToString(self) -> String {
+		match self {
+			.Verified => "verified"
+			.RetriesRemaining(n) => "retries_remaining(" + n.ToString() + ")"
+			.Blocked => "blocked"
+			.SecurityStatusNotSatisfied => "security_status_not_satisfied"
+		}
+	}
+}
+
+@When(BuildTarget.ARCH != .Js) {
+	/// Securely overwrites every byte of a mutable byte list with zero using `std.crypto.Zeroize`.
+	pub fun ZeroizeBytes(buf: List[U8]) {
+		if buf.IsEmpty() {
+			return
+		}
+		crypto.Zeroize(buf.AsSlice())
+	}
+}
+
+@When(BuildTarget.ARCH == .Js) {
+	/// Overwrites every byte of a mutable byte list with zero on JS targets.
+	pub fun ZeroizeBytes(buf: List[U8]) {
+		var i: I64 = 0
+		for i < buf.Len() {
+			buf.Set(i, 0u8)
+			i += 1
+		}
+	}
+}
+
+/// High-level ISO 7816-4 card session parameterized over any `CardTransport`.
+pub struct CardSession[T] {
+	transport: T
+	config: SessionConfig
+}
+
+def[T] CardSession[T] where T: CardTransport {
+	/// Wraps `transport` in a `CardSession` with default protocol safety limits.
+	pub fun New(transport: T) -> CardSession[T] {
+		CardSession{ transport: transport; config: SessionConfig.Default() }
+	}
+
+	/// Wraps `transport` in a `CardSession` with explicit `SessionConfig` limits.
+	pub fun WithConfig(transport: T, config: SessionConfig) -> CardSession[T] {
+		CardSession{ transport: transport; config: config }
+	}
+
+	/// Returns the active `SessionConfig`.
+	pub fun Config(self) -> SessionConfig {
+		self.config
+	}
+
+	/// Unwraps the session and returns the underlying `CardTransport`.
+	pub fun IntoInner(self) -> T {
+		self.transport
+	}
+
+	/// Returns the raw ATR bytes from the underlying transport.
+	pub fun RawAtr(self) -> List[U8] ! CardError {
+		self.transport.Atr()
+	}
+
+	/// Fetches and strictly parses the card's ISO 7816-3 ATR.
+	pub fun Atr(self) -> Atr ! CardError {
+		let raw = try self.transport.Atr()
+		ParseAtr(raw.AsSlice())
+	}
+
+	/// Resets the underlying card transport.
+	pub fun Reset(var self) -> Unit ! CardError {
+		self.transport.Reset()
+	}
+
+	/// Transmits a pre-encoded Command APDU without automatic `0x6Cxx`/`0x61xx` handling.
+	pub fun TransmitRaw(var self, apdu: Slice[U8]) -> ResponseApdu ! CardError {
+		let rawResp = try self.transport.Transmit(apdu)
+		ResponseApdu.Decode(rawResp.AsSlice())
+	}
+
+	/// Transmits a `CommandApdu` with automatic bounded `0x6Cxx` (`WrongLe`) retry
+	/// and automatic bounded `0x61xx` (`GET RESPONSE`) response chaining.
+	pub fun Transmit(var self, cmd: CommandApdu) -> ResponseApdu ! CardError {
+		if self.config.maxChainChunks <= 0 || self.config.maxResponseBytes <= 0 || self.config.maxLeRetries < 0 {
+			return .Err(CardError.New(.InvalidApdu, "session config bounds must be valid"))
+		}
+		var current = cmd
+		var leRetries: I64 = 0
+		var resp = ResponseApdu.New([], 0u8, 0u8)
+
+		for true {
+			let wire = try current.Encode()
+			resp = try self.TransmitRaw(wire.AsSlice())
+			match resp.Status() {
+				.WrongLe(expectedByte) => {
+					leRetries += 1
+					if leRetries > self.config.maxLeRetries {
+						return .Err(CardError.New(.LimitExceeded, "exceeded max 0x6Cxx Le retry limit"))
+					}
+					let adjustedLe = if expectedByte == 0u8 {
+						MAX_SHORT_LE
+					} else {
+						expectedByte as I64
+					}
+					current = CommandApdu{
+						cla: current.cla
+						ins: current.ins
+						p1: current.p1
+						p2: current.p2
+						data: current.data
+						le: .Some(adjustedLe)
+						extended: current.extended
+					}
+				}
+				_ => {
+					break
+				}
+			}
+		}
+
+		if resp.data.Len() > self.config.maxResponseBytes {
+			return .Err(CardError.New(.LimitExceeded, "card response exceeds maxResponseBytes limit"))
+		}
+
+		// Handle 0x61xx GET RESPONSE chaining with strict chunk and byte caps.
+		let assembled = List[U8].WithCapacity(resp.data.Len())
+		bytes.AppendList(assembled, resp.data)
+		var chunks: I64 = 0
+		var finalSw1 = resp.sw1
+		var finalSw2 = resp.sw2
+
+		for finalSw1 == 0x61u8 {
+			chunks += 1
+			if chunks > self.config.maxChainChunks {
+				return .Err(CardError.New(.LimitExceeded, "exceeded max 0x61xx GET RESPONSE chaining chunk limit"))
+			}
+			let nextLe = if finalSw2 == 0u8 {
+				MAX_SHORT_LE
+			} else {
+				finalSw2 as I64
+			}
+			let getRespCmd = CommandApdu.WithLe(current.cla & 0x03u8, INS_GET_RESPONSE, 0x00u8, 0x00u8, nextLe)
+			let wire = try getRespCmd.Encode()
+			let nextResp = try self.TransmitRaw(wire.AsSlice())
+			if assembled.Len() + nextResp.data.Len() > self.config.maxResponseBytes {
+				return .Err(CardError.New(.LimitExceeded, "chained card response exceeds maxResponseBytes limit"))
+			}
+			bytes.AppendList(assembled, nextResp.data)
+			finalSw1 = nextResp.sw1
+			finalSw2 = nextResp.sw2
+			// Guard against a misbehaving card returning 0x61xx with 0 payload repeatedly.
+			if finalSw1 == 0x61u8 && nextResp.data.IsEmpty() {
+				return .Err(CardError.New(.LimitExceeded, "empty 0x61xx GET RESPONSE chunk indicates chaining loop"))
+			}
+		}
+
+		.Ok(ResponseApdu.New(assembled, finalSw1, finalSw2))
+	}
+
+	/// Selects an application / Dedicated File (DF) by ISO 7816-4 AID (`5..=16` bytes).
+	pub fun SelectByAid(var self, aid: Slice[U8]) -> ResponseApdu ! CardError {
+		if aid.Len() < 5 || aid.Len() > 16 {
+			return .Err(CardError.New(.InvalidApdu, "ISO 7816-4 AID length must be in 5..=16 bytes"))
+		}
+		let aidCopy = List[U8].WithCapacity(aid.Len())
+		bytes.AppendSlice(aidCopy, aid)
+		let cmd = CommandApdu.WithDataAndLe(0x00u8, INS_SELECT, 0x04u8, 0x00u8, aidCopy, MAX_SHORT_LE)
+		let resp = try self.Transmit(cmd)
+		if !resp.IsOk() {
+			return .Err(CardError.FromStatus(resp.sw1, resp.sw2, "SELECT by AID failed: " + resp.Status().ToString()))
+		}
+		.Ok(resp)
+	}
+
+	/// Reads `length` bytes from the currently selected transparent Elementary File
+	/// starting at `offset` using chunked ISO 7816-4 `READ BINARY` (`INS=0xB0`) commands.
+	pub fun ReadBinary(var self, offset: I64, length: I64) -> List[U8] ! CardError {
+		if offset < 0 || length < 0 {
+			return .Err(CardError.New(.InvalidApdu, "READ BINARY offset and length must be non-negative"))
+		}
+		if length == 0 {
+			return .Ok([])
+		}
+		if length > self.config.maxResponseBytes {
+			return .Err(CardError.New(.LimitExceeded, "READ BINARY length exceeds maxResponseBytes"))
+		}
+		if offset + length > 32767 {
+			return .Err(CardError.New(.InvalidApdu, "READ BINARY offset+length exceeds 15-bit ISO 7816-4 addressing (32767)"))
+		}
+		let out = List[U8].WithCapacity(length)
+		var pos = offset
+		var remaining = length
+		for remaining > 0 {
+			let chunkLen = if remaining > MAX_SHORT_LE {
+				MAX_SHORT_LE
+			} else {
+				remaining
+			}
+			let p1 = ((pos >> 8) & 0x7F) as U8
+			let p2 = (pos & 0xFF) as U8
+			let cmd = CommandApdu.WithLe(0x00u8, INS_READ_BINARY, p1, p2, chunkLen)
+			let resp = try self.Transmit(cmd)
+			if !resp.IsOk() {
+				// 0x6282 signals end of file reached before reading Le bytes; return partial data if any.
+				if resp.sw1 == 0x62u8 && resp.sw2 == 0x82u8 {
+					bytes.AppendList(out, resp.data)
+					break
+				}
+				return .Err(CardError.FromStatus(resp.sw1, resp.sw2, "READ BINARY failed: " + resp.Status().ToString()))
+			}
+			if resp.data.IsEmpty() {
+				break
+			}
+			bytes.AppendList(out, resp.data)
+			pos += resp.data.Len()
+			remaining -= resp.data.Len()
+			if resp.data.Len() < chunkLen {
+				break
+			}
+		}
+		.Ok(out)
+	}
+
+	/// Reads a 2-byte tagged data object using ISO 7816-4 `GET DATA` (`INS=0xCA`).
+	pub fun GetData(var self, tag: U16, le: I64) -> List[U8] ! CardError {
+		let p1 = ((tag >> 8u16) & 0xFFu16) as U8
+		let p2 = (tag & 0xFFu16) as U8
+		let reqLe = if le <= 0 { MAX_SHORT_LE } else { le }
+		let cmd = CommandApdu.WithLe(0x00u8, INS_GET_DATA, p1, p2, reqLe)
+		let resp = try self.Transmit(cmd)
+		if !resp.IsOk() {
+			return .Err(CardError.FromStatus(resp.sw1, resp.sw2, "GET DATA (0xCA) failed: " + resp.Status().ToString()))
+		}
+		.Ok(resp.data)
+	}
+
+	/// Reads a BER-TLV addressed data object using ISO 7816-4 odd-INS `GET DATA` (`INS=0xCB`).
+	pub fun GetDataObject(var self, p1: U8, p2: U8, tagList: Slice[U8]) -> List[U8] ! CardError {
+		if tagList.IsEmpty() {
+			return .Err(CardError.New(.InvalidApdu, "GET DATA (0xCB) tag list cannot be empty"))
+		}
+		let payload = List[U8].WithCapacity(tagList.Len())
+		bytes.AppendSlice(payload, tagList)
+		let cmd = CommandApdu.WithDataAndLe(0x00u8, INS_GET_DATA_ODD, p1, p2, payload, MAX_SHORT_LE)
+		let resp = try self.Transmit(cmd)
+		if !resp.IsOk() {
+			return .Err(CardError.FromStatus(resp.sw1, resp.sw2, "GET DATA (0xCB) failed: " + resp.Status().ToString()))
+		}
+		.Ok(resp.data)
+	}
+
+	/// Queries PIN verification status without presenting a PIN (Case 1 `VERIFY` `00 20 00 pinRef`).
+	pub fun QueryPinStatus(var self, pinRef: U8) -> PinStatus ! CardError {
+		let cmd = CommandApdu.New(0x00u8, INS_VERIFY, 0x00u8, pinRef)
+		let resp = try self.Transmit(cmd)
+		match resp.Status() {
+			.Ok => .Ok(.Verified)
+			.PinRetriesRemaining(rem) => {
+				if rem == 0u8 {
+					return .Ok(.Blocked)
+				}
+				.Ok(.RetriesRemaining(rem as I64))
+			}
+			.AuthMethodBlocked => .Ok(.Blocked)
+			.SecurityStatusNotSatisfied => .Ok(.SecurityStatusNotSatisfied)
+			_ => .Err(CardError.FromStatus(resp.sw1, resp.sw2, "VERIFY status query failed: " + resp.Status().ToString()))
+		}
+	}
+
+	/// Performs compliant authorized ISO 7816-4 PIN verification (`INS=0x20`).
+	///
+	/// Always zeroizes internal PIN and encoded APDU buffers via `ZeroizeBytes` before returning.
+	/// Reports remaining retries in `CardError.retriesRemaining` when `0x63Cx` is returned.
+	pub fun VerifyPin(var self, pinRef: U8, pin: Slice[U8]) -> Unit ! CardError {
+		if pin.IsEmpty() || pin.Len() > MAX_PIN_LEN {
+			return .Err(CardError.New(.InvalidApdu, "PIN length must be in 1..=64 bytes"))
+		}
+		let pinBuf = List[U8].WithCapacity(pin.Len())
+		bytes.AppendSlice(pinBuf, pin)
+		defer {
+			ZeroizeBytes(pinBuf)
+		}
+		let cmd = CommandApdu.WithData(0x00u8, INS_VERIFY, 0x00u8, pinRef, pinBuf)
+		let wire = try cmd.Encode()
+		defer {
+			ZeroizeBytes(wire)
+		}
+		let resp = try self.TransmitRaw(wire.AsSlice())
+		match resp.Status() {
+			.Ok => .Ok(.())
+			.PinRetriesRemaining(rem) => {
+				let retries = rem as I64
+				let msg = if retries == 0 {
+					"PIN blocked (0 retries remaining)"
+				} else {
+					"incorrect PIN (" + retries.ToString() + " retries remaining)"
+				}
+				.Err(CardError.PinError(retries, resp.sw1, resp.sw2, msg))
+			}
+			.AuthMethodBlocked => .Err(CardError.PinError(0, resp.sw1, resp.sw2, "PIN authentication method blocked (6983)"))
+			_ => .Err(CardError.FromStatus(resp.sw1, resp.sw2, "VERIFY failed: " + resp.Status().ToString()))
+		}
+	}
+
+	/// Pads `pin` to `padLen` bytes with `padByte` (e.g., PIV 8-byte `0xFF` padding),
+	/// runs `VerifyPin`, and zeroizes the padded buffer unconditionally before returning.
+	pub fun VerifyPinPadded(var self, pinRef: U8, pin: Slice[U8], padLen: I64, padByte: U8) -> Unit ! CardError {
+		if padLen <= 0 || padLen > MAX_PIN_LEN {
+			return .Err(CardError.New(.InvalidApdu, "padLen must be in 1..=64 bytes"))
+		}
+		if pin.IsEmpty() || pin.Len() > padLen {
+			return .Err(CardError.New(.InvalidApdu, "PIN length must be in 1..=padLen"))
+		}
+		let padded = List[U8].WithCapacity(padLen)
+		bytes.AppendSlice(padded, pin)
+		for padded.Len() < padLen {
+			padded.Push(padByte)
+		}
+		defer {
+			ZeroizeBytes(padded)
+		}
+		self.VerifyPin(pinRef, padded.AsSlice())
+	}
+}

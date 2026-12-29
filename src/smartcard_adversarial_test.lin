@@ -1,0 +1,324 @@
+//! Adversarial tests for malformed APDUs, corrupt/truncated ATRs, BER-TLV bombs,
+//! and infinite 0x61xx / 0x6Cxx chaining-loop protections.
+
+@file:When(BuildTarget.IS_TEST)
+
+import bytes
+import std.testing
+
+@Test
+fun TestAdversarialMalformedApdus(t: ^testing.Test) {
+	// Shorter than 4-byte header.
+	let shortInputs: List[List[U8]] = [[], [0x00u8], [0x00u8, 0xA4u8], [0x00u8, 0xA4u8, 0x04u8]]
+	var i: I64 = 0
+	for i < shortInputs.Len() {
+		match CommandApdu.Decode(shortInputs[i].AsSlice()) {
+			.Ok(_) => t.Fail("short APDU must fail")
+			.Err(e) => t.Assert(e.kind == .InvalidApdu, "short APDU must return InvalidApdu")
+		}
+		i += 1
+	}
+
+	// Case 3S truncated payload (Lc=5, only 2 bytes follow).
+	let trunc3s: List[U8] = [0x00u8, 0xA4u8, 0x04u8, 0x00u8, 0x05u8, 0xAAu8, 0xBBu8]
+	match CommandApdu.Decode(trunc3s.AsSlice()) {
+		.Ok(_) => t.Fail("truncated Case3S must fail")
+		.Err(e) => t.Assert(e.kind == .InvalidApdu, "truncated Case3S -> InvalidApdu")
+	}
+
+	// Trailing extra bytes after Case 4S (Lc=1, 3 bytes follow instead of 1 or 2).
+	let trail4s: List[U8] = [0x00u8, 0xA4u8, 0x04u8, 0x00u8, 0x01u8, 0xAAu8, 0x00u8, 0xFFu8]
+	match CommandApdu.Decode(trail4s.AsSlice()) {
+		.Ok(_) => t.Fail("trailing bytes Case4S must fail")
+		.Err(e) => t.Assert(e.kind == .InvalidApdu, "trailing Case4S -> InvalidApdu")
+	}
+
+	// Truncated 6-byte extended APDU.
+	let trunc6: List[U8] = [0x00u8, 0xA4u8, 0x04u8, 0x00u8, 0x00u8, 0x01u8]
+	match CommandApdu.Decode(trunc6.AsSlice()) {
+		.Ok(_) => t.Fail("6-byte extended APDU must fail")
+		.Err(e) => t.Assert(e.kind == .InvalidApdu, "6-byte extended -> InvalidApdu")
+	}
+
+	// Extended APDU with Lc=0 followed by data.
+	let zeroLcExt: List[U8] = [0x00u8, 0xA4u8, 0x04u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0xAAu8]
+	match CommandApdu.Decode(zeroLcExt.AsSlice()) {
+		.Ok(_) => t.Fail("extended Lc=0 with trailing data must fail")
+		.Err(e) => t.Assert(e.kind == .InvalidApdu, "extended Lc=0 -> InvalidApdu")
+	}
+
+	// Invalid Le bounds during encode.
+	let badLeZero = CommandApdu.WithLe(0x00u8, 0xB0u8, 0x00u8, 0x00u8, 0)
+	match badLeZero.Encode() {
+		.Ok(_) => t.Fail("Le=0 must fail")
+		.Err(e) => t.Assert(e.kind == .InvalidApdu, "Le=0 -> InvalidApdu")
+	}
+	let badLeHigh = CommandApdu.WithLe(0x00u8, 0xB0u8, 0x00u8, 0x00u8, 65537)
+	match badLeHigh.Encode() {
+		.Ok(_) => t.Fail("Le=65537 must fail")
+		.Err(e) => t.Assert(e.kind == .InvalidApdu, "Le=65537 -> InvalidApdu")
+	}
+
+	// Oversized Lc (65536 bytes).
+	let oversized = List[U8].WithCapacity(65536)
+	var k: I64 = 0
+	for k < 65536 {
+		oversized.Push(0x01u8)
+		k += 1
+	}
+	let badLc = CommandApdu.WithData(0x00u8, 0xDAu8, 0x00u8, 0x00u8, oversized)
+	match badLc.Encode() {
+		.Ok(_) => t.Fail("Lc=65536 must fail")
+		.Err(e) => t.Assert(e.kind == .InvalidApdu, "Lc=65536 -> InvalidApdu")
+	}
+
+	// Truncated ResponseApdu (< 2 bytes).
+	let emptyBytes: List[U8] = []
+	match ResponseApdu.Decode(emptyBytes.AsSlice()) {
+		.Ok(_) => t.Fail("empty response APDU must fail")
+		.Err(e) => t.Assert(e.kind == .InvalidApdu, "empty resp -> InvalidApdu")
+	}
+	match ResponseApdu.Decode([0x90u8].AsSlice()) {
+		.Ok(_) => t.Fail("1-byte response APDU must fail")
+		.Err(e) => t.Assert(e.kind == .InvalidApdu, "1-byte resp -> InvalidApdu")
+	}
+}
+
+@Test
+fun TestAdversarialMalformedAtrs(t: ^testing.Test) {
+	// Empty and 1-byte ATRs.
+	let emptyAtr: List[U8] = []
+	match ParseAtr(emptyAtr.AsSlice()) {
+		.Ok(_) => t.Fail("empty ATR must fail")
+		.Err(e) => t.Assert(e.kind == .InvalidAtr, "empty ATR -> InvalidAtr")
+	}
+	match ParseAtr([0x3Bu8].AsSlice()) {
+		.Ok(_) => t.Fail("1-byte ATR must fail")
+		.Err(e) => t.Assert(e.kind == .InvalidAtr, "1-byte ATR -> InvalidAtr")
+	}
+
+	// Invalid TS byte.
+	match ParseAtr([0x3Au8, 0x00u8].AsSlice()) {
+		.Ok(_) => t.Fail("bad TS must fail")
+		.Err(e) => t.Assert(e.kind == .InvalidAtr, "bad TS -> InvalidAtr")
+	}
+
+	// Oversized ATR (34 bytes > 33 max).
+	let tooLong = List[U8].WithCapacity(34)
+	tooLong.Push(0x3Bu8)
+	var i: I64 = 1
+	for i < 34 {
+		tooLong.Push(0x00u8)
+		i += 1
+	}
+	match ParseAtr(tooLong.AsSlice()) {
+		.Ok(_) => t.Fail("34-byte ATR must fail")
+		.Err(e) => t.Assert(e.kind == .InvalidAtr, "34-byte ATR -> InvalidAtr")
+	}
+
+	// Truncated interface bytes (T0=0xF0 expects TA1,TB1,TC1,TD1).
+	match ParseAtr([0x3Bu8, 0xF0u8, 0x11u8, 0x00u8].AsSlice()) {
+		.Ok(_) => t.Fail("truncated interface bytes must fail")
+		.Err(e) => t.Assert(e.kind == .InvalidAtr, "truncated iface -> InvalidAtr")
+	}
+
+	// Truncated historical bytes (T0=0x05 expects 5 historical bytes, only 2 present).
+	match ParseAtr([0x3Bu8, 0x05u8, 0x01u8, 0x02u8].AsSlice()) {
+		.Ok(_) => t.Fail("truncated historical bytes must fail")
+		.Err(e) => t.Assert(e.kind == .InvalidAtr, "truncated hist -> InvalidAtr")
+	}
+
+	// Missing required TCK when T=1 is indicated.
+	match ParseAtr([0x3Bu8, 0x80u8, 0x01u8].AsSlice()) {
+		.Ok(_) => t.Fail("missing TCK for T=1 must fail")
+		.Err(e) => t.Assert(e.kind == .InvalidAtr, "missing TCK -> InvalidAtr")
+	}
+
+	// Corrupt TCK XOR checksum on otherwise valid PIV ATR.
+	let badTck = DefaultMockPivAtr()
+	let lastIdx = badTck.Len() - 1
+	badTck.Set(lastIdx, badTck[lastIdx] ^ 0xFFu8)
+	match ParseAtr(badTck.AsSlice()) {
+		.Ok(_) => t.Fail("corrupt TCK must fail")
+		.Err(e) => t.Assert(e.kind == .InvalidAtr, "corrupt TCK -> InvalidAtr")
+	}
+
+	// Trailing byte after valid T=0-only ATR.
+	match ParseAtr([0x3Bu8, 0x01u8, 0xAAu8, 0xBBu8].AsSlice()) {
+		.Ok(_) => t.Fail("trailing byte in T=0 ATR must fail")
+		.Err(e) => t.Assert(e.kind == .InvalidAtr, "trailing T=0 byte -> InvalidAtr")
+	}
+}
+
+@Test
+fun TestAdversarialBerTlvAndDepthBombs(t: ^testing.Test) {
+	// Indefinite length (0x80) MUST be rejected.
+	let indef: List[U8] = [0x61u8, 0x80u8, 0x80u8, 0x01u8, 0xAAu8, 0x00u8, 0x00u8]
+	match ParseBerTlv(indef.AsSlice()) {
+		.Ok(_) => t.Fail("indefinite length must fail")
+		.Err(e) => t.Assert(e.kind == .InvalidTlv, "indefinite -> InvalidTlv")
+	}
+
+	// Oversized length octets (0x85 -> 5 length bytes).
+	let oversizedLen: List[U8] = [0x80u8, 0x85u8, 0x01u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8]
+	match ParseBerTlv(oversizedLen.AsSlice()) {
+		.Ok(_) => t.Fail("5-byte length must fail")
+		.Err(e) => t.Assert(e.kind == .InvalidTlv, "oversized len -> InvalidTlv")
+	}
+
+	// Non-minimal long-form length (0x81 0x01).
+	let nonMin: List[U8] = [0x80u8, 0x81u8, 0x01u8, 0xFFu8]
+	match ParseBerTlv(nonMin.AsSlice()) {
+		.Ok(_) => t.Fail("non-minimal length must fail")
+		.Err(e) => t.Assert(e.kind == .InvalidTlv, "non-minimal -> InvalidTlv")
+	}
+
+	// Truncated value (claims 10 bytes, only 2 present).
+	let truncVal: List[U8] = [0x80u8, 0x0Au8, 0x01u8, 0x02u8]
+	match ParseBerTlv(truncVal.AsSlice()) {
+		.Ok(_) => t.Fail("truncated value must fail")
+		.Err(e) => t.Assert(e.kind == .InvalidTlv, "truncated val -> InvalidTlv")
+	}
+
+	// Truncated multi-byte tag and invalid leading zero (0x5F 0x80 0x01).
+	match ParseBerTlv([0x5Fu8, 0xC1u8].AsSlice()) {
+		.Ok(_) => t.Fail("truncated multi-byte tag must fail")
+		.Err(e) => t.Assert(e.kind == .InvalidTlv, "truncated tag -> InvalidTlv")
+	}
+	match ParseBerTlv([0x5Fu8, 0x80u8, 0x01u8, 0x00u8].AsSlice()) {
+		.Ok(_) => t.Fail("leading-zero multi-byte tag must fail")
+		.Err(e) => t.Assert(e.kind == .InvalidTlv, "leading zero tag -> InvalidTlv")
+	}
+
+	// Depth bomb: 17 nested constructed 0x61 TLV layers (> MAX_TLV_DEPTH=16).
+	var bomb: List[U8] = [0x80u8, 0x01u8, 0x42u8]
+	var depth: I64 = 0
+	for depth < MAX_TLV_DEPTH {
+		let wrapped: List[U8] = [0x61u8, bomb.Len() as U8]
+		bytes.AppendList(wrapped, bomb)
+		bomb = wrapped
+		depth += 1
+	}
+	match ParseBerTlv(bomb.AsSlice()) {
+		.Ok(_) => t.Fail("17-level TLV depth bomb must fail")
+		.Err(e) => t.Assert(e.kind == .LimitExceeded, "depth bomb -> LimitExceeded")
+	}
+
+	// Node budget limit exceeded.
+	let manyNodes: List[U8] = [0x80u8, 0x00u8, 0x80u8, 0x00u8, 0x80u8, 0x00u8, 0x80u8, 0x00u8]
+	let tightLimits = BerTlvLimits{ maxDepth: 16; maxNodes: 3; maxBytes: 1024 }
+	match ParseBerTlvWithLimits(manyNodes.AsSlice(), tightLimits) {
+		.Ok(_) => t.Fail("node count > 3 must fail")
+		.Err(e) => t.Assert(e.kind == .LimitExceeded, "node budget -> LimitExceeded")
+	}
+
+	// Compressed PIV certificate (0x71 01 01) cleanly rejected as Unsupported.
+	let nCert = match TlvNode.Raw(PIV_TAG_CERTIFICATE, [0x1Fu8, 0x8Bu8, 0x08u8]) {
+		.Ok(n) => n
+		.Err(e) => panic e.ToString()
+	}
+	let nInfo = match TlvNode.Raw(PIV_TAG_CERT_INFO, [0x01u8]) {
+		.Ok(n) => n
+		.Err(e) => panic e.ToString()
+	}
+	let innerBytes = match EncodeBerTlvList([nCert, nInfo]) {
+		.Ok(v) => v
+		.Err(e) => panic e.ToString()
+	}
+	match ParsePivCertificate(PIV_OBJ_CERT_AUTH, innerBytes.AsSlice()) {
+		.Ok(_) => t.Fail("compressed PIV cert must return Unsupported")
+		.Err(e) => t.Assert(e.kind == .Unsupported, "compressed cert -> Unsupported")
+	}
+
+	// Corrupt X.509 DER inside PIV 0x70 returns Asn1Error.
+	let badCertNode = match TlvNode.Raw(PIV_TAG_CERTIFICATE, [0x30u8, 0x03u8, 0x02u8, 0x01u8]) {
+		.Ok(n) => n
+		.Err(e) => panic e.ToString()
+	}
+	let badInner = match EncodeBerTlv(badCertNode) {
+		.Ok(v) => v
+		.Err(e) => panic e.ToString()
+	}
+	match ParsePivCertificate(PIV_OBJ_CERT_AUTH, badInner.AsSlice()) {
+		.Ok(_) => t.Fail("corrupt X.509 DER must fail")
+		.Err(e) => t.Assert(e.kind == .Asn1Error, "corrupt X.509 -> Asn1Error")
+	}
+}
+
+@Test
+fun TestAdversarialChainingLoopsAndTransportFaults(t: ^testing.Test) {
+	// 1. Infinite 0x61xx GET RESPONSE loop bounded by maxChainChunks.
+	var mockLoop = MockCardTransport.NewPivCard()
+	mockLoop.faultMode = .InfiniteMoreDataLoop
+	let cfg = SessionConfig{
+		maxChainChunks: 5
+		maxResponseBytes: 4096
+		maxLeRetries: 2
+		useExtendedApdu: false
+	}
+	var sessLoop = CardSession[MockCardTransport].WithConfig(mockLoop, cfg)
+	match sessLoop.Transmit(CommandApdu.New(0x00u8, 0xA4u8, 0x04u8, 0x00u8)) {
+		.Ok(_) => t.Fail("infinite 0x61xx loop must fail with LimitExceeded")
+		.Err(e) => t.Assert(e.kind == .LimitExceeded, "0x61xx loop -> LimitExceeded")
+	}
+	let used1 = sessLoop.IntoInner()
+	t.Equal(used1.transmittedCount, 6, "1 initial + 5 chained GET RESPONSE before abort")
+
+	// 2. Empty 0x61xx chunk aborts immediately on first empty chunk.
+	var mockEmpty = MockCardTransport.NewPivCard()
+	mockEmpty.faultMode = .EmptyMoreDataChunk
+	var sessEmpty = CardSession[MockCardTransport].WithConfig(mockEmpty, cfg)
+	match sessEmpty.Transmit(CommandApdu.New(0x00u8, 0xA4u8, 0x04u8, 0x00u8)) {
+		.Ok(_) => t.Fail("empty 0x61xx loop must fail")
+		.Err(e) => t.Assert(e.kind == .LimitExceeded, "empty 0x61xx -> LimitExceeded")
+	}
+
+	// 3. Infinite 0x6Cxx WrongLe retry loop bounded by maxLeRetries.
+	var mockLe = MockCardTransport.NewPivCard()
+	mockLe.faultMode = .InfiniteWrongLeLoop
+	var sessLe = CardSession[MockCardTransport].WithConfig(mockLe, cfg)
+	match sessLe.Transmit(CommandApdu.WithLe(0x00u8, 0xB0u8, 0x00u8, 0x00u8, 16)) {
+		.Ok(_) => t.Fail("infinite 0x6Cxx loop must fail")
+		.Err(e) => t.Assert(e.kind == .LimitExceeded, "0x6Cxx loop -> LimitExceeded")
+	}
+	let usedLe = sessLe.IntoInner()
+	t.Equal(usedLe.transmittedCount, 3, "1 initial + 2 retries before abort")
+
+	// 4. Truncated 1-byte card response fails cleanly.
+	var mockTrunc = MockCardTransport.NewPivCard()
+	mockTrunc.faultMode = .TruncatedResponse
+	var sessTrunc = CardSession[MockCardTransport].New(mockTrunc)
+	match sessTrunc.Transmit(CommandApdu.New(0x00u8, 0xA4u8, 0x04u8, 0x00u8)) {
+		.Ok(_) => t.Fail("truncated response must fail")
+		.Err(e) => t.Assert(e.kind == .InvalidApdu, "truncated resp -> InvalidApdu")
+	}
+
+	// 5. Underlying transport failure propagates cleanly.
+	var mockFail = MockCardTransport.NewPivCard()
+	mockFail.faultMode = .TransportFailure
+	var sessFail = CardSession[MockCardTransport].New(mockFail)
+	match sessFail.Atr() {
+		.Ok(_) => t.Fail("transport failure on ATR must fail")
+		.Err(e) => t.Assert(e.kind == .TransportError, "ATR transport fail -> TransportError")
+	}
+	match sessFail.SelectPiv() {
+		.Ok(_) => t.Fail("transport failure on SelectPiv must fail")
+		.Err(e) => t.Assert(e.kind == .TransportError, "SelectPiv transport fail -> TransportError")
+	}
+
+	// 6. Invalid session inputs rejected before hitting transport.
+	var cleanSess = CardSession[MockCardTransport].New(MockCardTransport.NewPivCard())
+	match cleanSess.SelectByAid([0xA0u8, 0x00u8].AsSlice()) {
+		.Ok(_) => t.Fail("AID < 5 bytes must fail")
+		.Err(e) => t.Assert(e.kind == .InvalidApdu, "short AID -> InvalidApdu")
+	}
+	match cleanSess.ReadBinary(-1, 10) {
+		.Ok(_) => t.Fail("negative offset must fail")
+		.Err(e) => t.Assert(e.kind == .InvalidApdu, "negative offset -> InvalidApdu")
+	}
+	let emptyPin: List[U8] = []
+	match cleanSess.VerifyPin(PIV_PIN_REF_APPLICATION, emptyPin.AsSlice()) {
+		.Ok(_) => t.Fail("empty PIN must fail")
+		.Err(e) => t.Assert(e.kind == .InvalidApdu, "empty PIN -> InvalidApdu")
+	}
+}

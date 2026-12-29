@@ -1,0 +1,16 @@
+//! Dependency-inversion transport contract for smart card readers.
+//!
+//! Concrete OS reader backends (such as PC/SC) implement `CardTransport`
+//! without coupling the pure-Lin ISO 7816-3/4 protocol core to FFI or OS APIs.
+
+/// Transport abstraction for exchanging ISO 7816-4 APDUs with a smart card.
+pub trait CardTransport {
+	/// Transmits a single encoded Command APDU and returns the raw Response APDU bytes (including SW1/SW2).
+	pub fun Transmit(var self, apdu: Slice[U8]) -> List[U8] ! CardError
+
+	/// Returns the raw ISO 7816-3 Answer-To-Reset (ATR) bytes of the currently connected card.
+	pub fun Atr(self) -> List[U8] ! CardError
+
+	/// Resets the card session / connection state.
+	pub fun Reset(var self) -> Unit ! CardError
+}

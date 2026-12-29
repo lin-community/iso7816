@@ -1,0 +1,578 @@
+//! Unit, integration, PIV end-to-end, and concurrency tests for `smartcard`.
+
+@file:When(BuildTarget.IS_TEST)
+
+import asn1
+import bytes
+import std.testing
+
+@Test
+fun TestApduAllSevenCasesRoundTrip(t: ^testing.Test) {
+	// Case 1: header only
+	let c1 = CommandApdu.New(0x00u8, 0xA4u8, 0x04u8, 0x00u8)
+	match c1.Case() {
+		.Ok(k) => t.Assert(k == .Case1, "expected Case1")
+		.Err(e) => t.Fail("Case1 classification: " + e.ToString())
+	}
+	let enc1 = match c1.Encode() {
+		.Ok(v) => v
+		.Err(e) => panic e.ToString()
+	}
+	t.Equal(enc1.Len(), 4, "Case1 wire length must be 4")
+	let dec1 = match CommandApdu.Decode(enc1.AsSlice()) {
+		.Ok(v) => v
+		.Err(e) => panic e.ToString()
+	}
+	t.Equal(dec1.ins as I64, 0xA4, "Case1 INS")
+	t.Assert(dec1.data.IsEmpty(), "Case1 data empty")
+	match dec1.le {
+		.None => {}
+		.Some(_) => t.Fail("Case1 must have no Le")
+	}
+
+	// Case 2S: short Le=256 encodes as 0x00
+	let c2s = CommandApdu.WithLe(0x00u8, INS_READ_BINARY, 0x00u8, 0x00u8, 256)
+	let enc2s = match c2s.Encode() {
+		.Ok(v) => v
+		.Err(e) => panic e.ToString()
+	}
+	t.Equal(enc2s.Len(), 5, "Case2S length must be 5")
+	t.Equal(enc2s[4] as I64, 0, "Le=256 must encode as 0x00")
+	let dec2s = match CommandApdu.Decode(enc2s.AsSlice()) {
+		.Ok(v) => v
+		.Err(e) => panic e.ToString()
+	}
+	t.Equal(dec2s.le ?? -1, 256, "Case2S decoded Le=256")
+	t.Assert(!dec2s.extended, "Case2S must not be extended")
+
+	// Case 3S: short data, no Le
+	let c3s = CommandApdu.WithData(0x00u8, INS_VERIFY, 0x00u8, 0x80u8, [0x31u8, 0x32u8, 0x33u8])
+	let enc3s = match c3s.Encode() {
+		.Ok(v) => v
+		.Err(e) => panic e.ToString()
+	}
+	t.Equal(enc3s.Len(), 8, "Case3S length 5+3")
+	t.Equal(enc3s[4] as I64, 3, "Case3S Lc=3")
+	let dec3s = match CommandApdu.Decode(enc3s.AsSlice()) {
+		.Ok(v) => v
+		.Err(e) => panic e.ToString()
+	}
+	t.Assert(bytes.EqualBytes(dec3s.data, c3s.data), "Case3S data roundtrip")
+	match dec3s.le {
+		.None => {}
+		.Some(_) => t.Fail("Case3S must have no Le")
+	}
+
+	// Case 4S: short data + short Le
+	let c4s = CommandApdu.WithDataAndLe(0x00u8, INS_SELECT, 0x04u8, 0x00u8, PivAid(), 256)
+	let enc4s = match c4s.Encode() {
+		.Ok(v) => v
+		.Err(e) => panic e.ToString()
+	}
+	t.Equal(enc4s.Len(), 6 + 11, "Case4S length 6+11")
+	t.Equal(enc4s[enc4s.Len() - 1] as I64, 0, "Case4S Le=256 -> 0x00")
+	let dec4s = match CommandApdu.Decode(enc4s.AsSlice()) {
+		.Ok(v) => v
+		.Err(e) => panic e.ToString()
+	}
+	t.Assert(bytes.EqualBytes(dec4s.data, PivAid()), "Case4S AID payload")
+	t.Equal(dec4s.le ?? -1, 256, "Case4S Le")
+
+	// Case 2E: extended Le=65536 encodes as 00 00 00
+	let c2e = CommandApdu.WithLe(0x00u8, INS_GET_DATA, 0x00u8, 0x5Fu8, 65536)
+	let enc2e = match c2e.Encode() {
+		.Ok(v) => v
+		.Err(e) => panic e.ToString()
+	}
+	t.Equal(enc2e.Len(), 7, "Case2E length must be 7")
+	t.Equal(enc2e[4] as I64, 0, "Case2E marker 0x00")
+	t.Equal(enc2e[5] as I64, 0, "Case2E Le=65536 high byte")
+	t.Equal(enc2e[6] as I64, 0, "Case2E Le=65536 low byte")
+	let dec2e = match CommandApdu.Decode(enc2e.AsSlice()) {
+		.Ok(v) => v
+		.Err(e) => panic e.ToString()
+	}
+	t.Equal(dec2e.le ?? -1, 65536, "Case2E decoded Le=65536")
+	t.Assert(dec2e.extended, "Case2E extended flag")
+
+	// Case 3E: extended data (300 bytes)
+	let bigData = List[U8].WithCapacity(300)
+	var i: I64 = 0
+	for i < 300 {
+		bigData.Push((i & 0xFF) as U8)
+		i += 1
+	}
+	let c3e = CommandApdu.WithData(0x00u8, 0xDAu8, 0x00u8, 0x01u8, bigData)
+	let enc3e = match c3e.Encode() {
+		.Ok(v) => v
+		.Err(e) => panic e.ToString()
+	}
+	t.Equal(enc3e.Len(), 7 + 300, "Case3E length 7+300")
+	t.Equal(enc3e[4] as I64, 0, "Case3E extended marker")
+	t.Equal(enc3e[5] as I64, 1, "Case3E Lc high byte (300 >> 8)")
+	t.Equal(enc3e[6] as I64, 44, "Case3E Lc low byte (300 & 0xFF)")
+	let dec3e = match CommandApdu.Decode(enc3e.AsSlice()) {
+		.Ok(v) => v
+		.Err(e) => panic e.ToString()
+	}
+	t.Assert(bytes.EqualBytes(dec3e.data, bigData), "Case3E payload roundtrip")
+	t.Assert(dec3e.extended, "Case3E extended flag")
+
+	// Case 4E: extended data + extended Le=1024
+	let c4e = CommandApdu.WithDataAndLe(0x00u8, 0x87u8, 0x07u8, 0x9Au8, bigData, 1024)
+	let enc4e = match c4e.Encode() {
+		.Ok(v) => v
+		.Err(e) => panic e.ToString()
+	}
+	t.Equal(enc4e.Len(), 9 + 300, "Case4E length 9+300")
+	let dec4e = match CommandApdu.Decode(enc4e.AsSlice()) {
+		.Ok(v) => v
+		.Err(e) => panic e.ToString()
+	}
+	t.Assert(bytes.EqualBytes(dec4e.data, bigData), "Case4E payload roundtrip")
+	t.Equal(dec4e.le ?? -1, 1024, "Case4E Le=1024")
+	t.Assert(dec4e.extended, "Case4E extended flag")
+}
+
+@Test
+fun TestResponseApduAndStatusWordClassifier(t: ^testing.Test) {
+	let respRaw: List[U8] = [0xDEu8, 0xADu8, 0xBEu8, 0xEFu8, 0x90u8, 0x00u8]
+	let resp = match ResponseApdu.Decode(respRaw.AsSlice()) {
+		.Ok(r) => r
+		.Err(e) => panic e.ToString()
+	}
+	t.Assert(resp.IsOk(), "0x9000 must be Ok")
+	t.Equal(resp.Sw() as I64, 0x9000, "Sw() == 0x9000")
+	t.Equal(resp.data.Len(), 4, "payload len 4")
+	t.Assert(bytes.EqualBytes(resp.Encode(), respRaw), "ResponseApdu roundtrip")
+
+	match ClassifyStatusWord(0x61u8, 0x20u8) {
+		.MoreData(rem) => t.Equal(rem as I64, 0x20, "0x6120 remaining")
+		_ => t.Fail("expected MoreData")
+	}
+	match ClassifyStatusWord(0x6Cu8, 0x40u8) {
+		.WrongLe(le) => t.Equal(le as I64, 0x40, "0x6C40 expected Le")
+		_ => t.Fail("expected WrongLe")
+	}
+	match ClassifyStatusWord(0x63u8, 0xC3u8) {
+		.PinRetriesRemaining(n) => t.Equal(n as I64, 3, "0x63C3 retries=3")
+		_ => t.Fail("expected PinRetriesRemaining")
+	}
+	match ClassifyStatusWord(0x69u8, 0x82u8) {
+		.SecurityStatusNotSatisfied => {}
+		_ => t.Fail("expected SecurityStatusNotSatisfied")
+	}
+	match ClassifyStatusWord(0x69u8, 0x83u8) {
+		.AuthMethodBlocked => {}
+		_ => t.Fail("expected AuthMethodBlocked")
+	}
+	match ClassifyStatusWord(0x6Au8, 0x82u8) {
+		.FileNotFound => {}
+		_ => t.Fail("expected FileNotFound")
+	}
+	match ClassifyStatusWord(0x6Du8, 0x00u8) {
+		.InsNotSupported => {}
+		_ => t.Fail("expected InsNotSupported")
+	}
+	match ClassifyStatusWord(0x6Eu8, 0x00u8) {
+		.ClaNotSupported => {}
+		_ => t.Fail("expected ClaNotSupported")
+	}
+	match ClassifyStatusWord(0x6Fu8, 0x11u8) {
+		.Unknown(code) => t.Equal(code as I64, 0x6F11, "Unknown SW code")
+		_ => t.Fail("expected Unknown")
+	}
+}
+
+@Test
+fun TestAtrParsingDirectInverseAndT1Checksum(t: ^testing.Test) {
+	// 1. Direct convention, T=0 only (no TCK), 4 historical bytes.
+	let atrT0: List[U8] = [0x3Bu8, 0x14u8, 0x11u8, b'T', b'E', b'S', b'T']
+	let parsed0 = match ParseAtr(atrT0.AsSlice()) {
+		.Ok(a) => a
+		.Err(e) => panic e.ToString()
+	}
+	t.Assert(parsed0.convention == .Direct, "direct convention")
+	t.Assert(parsed0.SupportsT0(), "implicit T=0 support")
+	t.Assert(!parsed0.SupportsT1(), "no T=1 support")
+	t.Equal(parsed0.interfaceBytes.Len(), 1, "1 interface level")
+	t.Equal((parsed0.interfaceBytes[0].ta ?? 0u8) as I64, 0x11, "TA1 == 0x11")
+	t.Equal(bytes.ToStringBytes(parsed0.historicalBytes), "TEST", "historical bytes")
+	match parsed0.tck {
+		.None => {}
+		.Some(_) => t.Fail("T=0-only ATR must not carry TCK")
+	}
+
+	// 2. Inverse convention, T=0 only.
+	let atrInv: List[U8] = [0x3Fu8, 0x02u8, 0xAAu8, 0x55u8]
+	let parsedInv = match ParseAtr(atrInv.AsSlice()) {
+		.Ok(a) => a
+		.Err(e) => panic e.ToString()
+	}
+	t.Assert(parsedInv.convention == .Inverse, "inverse convention")
+	t.Equal(parsedInv.historicalBytes.Len(), 2, "2 historical bytes")
+
+	// 3. Multi-protocol T=0 + T=1 ATR with valid TCK XOR checksum.
+	let rawDual: List[U8] = [0x3Bu8, 0x84u8, 0x80u8, 0x01u8, 0x4Du8, 0x4Fu8, 0x43u8, 0x4Bu8]
+	let tck = match ComputeAtrTck(rawDual.AsSlice()) {
+		.Ok(v) => v
+		.Err(e) => panic e.ToString()
+	}
+	rawDual.Push(tck)
+	let parsedDual = match ParseAtr(rawDual.AsSlice()) {
+		.Ok(a) => a
+		.Err(e) => panic e.ToString()
+	}
+	t.Assert(parsedDual.SupportsT0(), "supports T=0")
+	t.Assert(parsedDual.SupportsT1(), "supports T=1")
+	t.Equal(bytes.ToStringBytes(parsedDual.historicalBytes), "MOCK", "historical MOCK")
+	t.Equal((parsedDual.tck ?? 0u8) as I64, tck as I64, "TCK matches")
+
+	// 4. Default mock PIV ATR.
+	let mockAtr = DefaultMockPivAtr()
+	let parsedMock = match ParseAtr(mockAtr.AsSlice()) {
+		.Ok(a) => a
+		.Err(e) => panic e.ToString()
+	}
+	t.Assert(parsedMock.SupportsT1(), "mock PIV ATR supports T=1")
+	t.Equal(bytes.ToStringBytes(parsedMock.historicalBytes), "PIV-MOCK", "mock historical bytes")
+	t.Assert(parsedMock.ToHex().Len() == mockAtr.Len() * 2, "ATR hex length")
+}
+
+@Test
+fun TestBerTlvMultiByteTagsLongLengthAndSearch(t: ^testing.Test) {
+	let bigVal = List[U8].WithCapacity(300)
+	var i: I64 = 0
+	for i < 300 {
+		bigVal.Push((i * 3 + 1 & 0xFF) as U8)
+		i += 1
+	}
+	let nLeaf1 = match TlvNode.Primitive(0x5F20u64, bytes.FromStringBytes("ALICE/EXAMPLE")) {
+		.Ok(n) => n
+		.Err(e) => panic e.ToString()
+	}
+	let nLeaf2 = match TlvNode.Primitive(0x5FC105u64, bigVal) {
+		.Ok(n) => n
+		.Err(e) => panic e.ToString()
+	}
+	let nInner = match TlvNode.Constructed(0x7F49u64, [nLeaf1, nLeaf2]) {
+		.Ok(n) => n
+		.Err(e) => panic e.ToString()
+	}
+	let nRoot = match TlvNode.Constructed(0x61u64, [nInner]) {
+		.Ok(n) => n
+		.Err(e) => panic e.ToString()
+	}
+	let wire = match EncodeBerTlv(nRoot) {
+		.Ok(v) => v
+		.Err(e) => panic e.ToString()
+	}
+	let decoded = match ParseBerTlvSingle(wire.AsSlice()) {
+		.Ok(n) => n
+		.Err(e) => panic e.ToString()
+	}
+	t.Equal(decoded.tag as I64, 0x61, "root tag 0x61")
+	t.Assert(decoded.constructed, "root is constructed")
+	t.Assert(decoded.tagClass == .Application, "0x61 is Application class")
+
+	match decoded.FindDescendant(0x5F20u64) {
+		.Some(found) => t.Equal(bytes.ToStringBytes(found.value), "ALICE/EXAMPLE", "2-byte tag 0x5F20")
+		.None => t.Fail("missing 0x5F20 descendant")
+	}
+	match decoded.FindDescendant(0x5FC105u64) {
+		.Some(found) => {
+			t.Equal(found.tagBytes.Len(), 3, "3-byte tag length")
+			t.Assert(bytes.EqualBytes(found.value, bigVal), "300-byte long-length value")
+		}
+		.None => t.Fail("missing 0x5FC105 descendant")
+	}
+	let allInner = FindAllByTag([decoded], 0x7F49u64)
+	t.Equal(allInner.Len(), 1, "FindAllByTag count")
+
+	// Exact depth boundary: depth == MAX_TLV_DEPTH (16) MUST succeed.
+	var cur = match TlvNode.Primitive(0x80u64, [0x42u8]) {
+		.Ok(n) => n
+		.Err(e) => panic e.ToString()
+	}
+	var d: I64 = 1
+	for d < MAX_TLV_DEPTH {
+		cur = match TlvNode.Constructed(0x61u64, [cur]) {
+			.Ok(n) => n
+			.Err(e) => panic e.ToString()
+		}
+		d += 1
+	}
+	let exactWire = match EncodeBerTlv(cur) {
+		.Ok(v) => v
+		.Err(e) => panic e.ToString()
+	}
+	match ParseBerTlvSingle(exactWire.AsSlice()) {
+		.Ok(okNode) => match okNode.FindDescendant(0x80u64) {
+			.Some(leaf) => t.Equal(leaf.value[0] as I64, 0x42, "depth=16 leaf value")
+			.None => t.Fail("depth=16 leaf missing")
+		}
+		.Err(e) => t.Fail("exact MAX_TLV_DEPTH should succeed: " + e.ToString())
+	}
+}
+
+@Test
+fun TestCardSessionPivEndToEndChainingWrongLePinAndCert(t: ^testing.Test) {
+	var mock = MockCardTransport.NewPivCard()
+	mock.triggerWrongLeOnce = true
+	var session = CardSession[MockCardTransport].New(mock)
+
+	// 1. ATR parsing through session.
+	let atr = match session.Atr() {
+		.Ok(a) => a
+		.Err(e) => panic e.ToString()
+	}
+	t.Assert(atr.SupportsT1(), "session ATR supports T=1")
+
+	// 2. Select PIV applet (exercises 0x6Cxx WrongLe automatic retry on first command).
+	let selectResp = match session.SelectPiv() {
+		.Ok(r) => r
+		.Err(e) => panic e.ToString()
+	}
+	t.Assert(selectResp.IsOk(), "SelectPiv OK")
+	let fci = match ParseBerTlvSingle(selectResp.data.AsSlice()) {
+		.Ok(n) => n
+		.Err(e) => panic e.ToString()
+	}
+	match fci.FindChild(0x50u64) {
+		.Some(label) => t.Equal(bytes.ToStringBytes(label.value), "PIV-MOCK", "FCI label")
+		.None => t.Fail("FCI missing 0x50 label")
+	}
+
+	// 3. Read public CHUID.
+	let chuid = match session.ReadPivChuid() {
+		.Ok(c) => c
+		.Err(e) => panic e.ToString()
+	}
+	t.Equal(chuid.guid.Len(), 16, "CHUID GUID 16 bytes")
+	t.Equal(chuid.guidHex, "0123456789abcdef1032547698badcfe", "CHUID GUID hex")
+	t.Equal(chuid.expirationDate, "20301231", "CHUID expiration")
+	t.Assert(chuid.hasSignature, "CHUID signature present")
+
+	// 4. Read public X.509 PIV Auth Certificate (triggers 0x61xx GET RESPONSE chaining + asn1 X509Summary!).
+	let pivCert = match session.ReadPivCertificate(PIV_OBJ_CERT_AUTH) {
+		.Ok(c) => c
+		.Err(e) => panic e.ToString()
+	}
+	t.Assert(pivCert.certDer.Len() > 256, "certificate DER larger than single 128-byte chunk")
+	t.Equal(pivCert.summary.subjectCn, "Alice Example PIV Auth", "X.509 subject CN via asn1")
+	t.Equal(pivCert.summary.issuerCn, "Mock PIV Issuing CA", "X.509 issuer CN via asn1")
+	t.Equal(pivCert.summary.sigAlgOid, asn1.OID_ECDSA_WITH_SHA256, "X.509 sigAlgOid")
+	t.Equal(pivCert.summary.publicKeyCurveOid, asn1.OID_SECP256R1, "X.509 curve OID")
+	t.Equal(pivCert.summary.sanDns.Len(), 1, "X.509 SAN DNS count")
+	t.Equal(pivCert.summary.sanDns[0], "piv-user.example.com", "X.509 SAN DNS")
+
+	// 5. Printed Info requires PIN before verify (0x6982 SecurityStatusNotSatisfied).
+	match session.ReadPivPrintedInfo() {
+		.Ok(_) => t.Fail("expected 0x6982 before PIN verification")
+		.Err(e) => {
+			t.Assert(e.kind == .StatusError, "expected StatusError")
+			t.Equal(e.StatusWordU16() as I64, 0x6982, "expected SW=6982")
+		}
+	}
+
+	// 6. Query PIN status -> 3 retries remaining.
+	match session.QueryPinStatus(PIV_PIN_REF_APPLICATION) {
+		.Ok(st) => match st {
+			.RetriesRemaining(n) => t.Equal(n, 3, "initial retries=3")
+			_ => t.Fail("expected RetriesRemaining(3)")
+		}
+		.Err(e) => t.Fail("QueryPinStatus: " + e.ToString())
+	}
+
+	// 7. Wrong PIN reports remaining retries (2).
+	let badPin = bytes.FromStringBytes("000000")
+	match session.VerifyPivPin(badPin.AsSlice()) {
+		.Ok(_) => t.Fail("wrong PIN must fail")
+		.Err(e) => {
+			t.Assert(e.kind == .PinInvalid, "expected PinInvalid")
+			t.Equal(e.retriesRemaining, 2, "retries decremented to 2")
+		}
+	}
+
+	// 8. Authorized correct PIN succeeds and unlocks Printed Info.
+	let goodPin = bytes.FromStringBytes("123456")
+	match session.VerifyPivPin(goodPin.AsSlice()) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("valid PIN must succeed: " + e.ToString())
+	}
+	match session.QueryPinStatus(PIV_PIN_REF_APPLICATION) {
+		.Ok(st) => match st {
+			.Verified => {}
+			_ => t.Fail("expected Verified after valid PIN")
+		}
+		.Err(e) => t.Fail("QueryPinStatus after verify: " + e.ToString())
+	}
+	let printed = match session.ReadPivPrintedInfo() {
+		.Ok(p) => p
+		.Err(e) => panic e.ToString()
+	}
+	t.Equal(printed.name, "Alice Example", "PrintedInfo name")
+	t.Equal(printed.employeeAffiliation, "Engineering", "PrintedInfo affiliation")
+	t.Equal(printed.agencyCardSerial, "SN-9001", "PrintedInfo serial")
+	t.Equal(printed.issuerIdentification, "Lin Community Org", "PrintedInfo issuer")
+
+	// 9. Chunked ReadBinary (600 bytes across multiple 256-byte reads) and GetData (0xCA).
+	let binData = match session.ReadBinary(0, 600) {
+		.Ok(d) => d
+		.Err(e) => panic e.ToString()
+	}
+	t.Equal(binData.Len(), 600, "ReadBinary 600 bytes")
+	t.Equal(binData[0] as I64, 3, "ReadBinary byte 0")
+	t.Equal(binData[599] as I64, 599 * 7 + 3 & 0xFF, "ReadBinary byte 599")
+
+	let subData = match session.ReadBinary(100, 50) {
+		.Ok(d) => d
+		.Err(e) => panic e.ToString()
+	}
+	t.Equal(subData.Len(), 50, "ReadBinary offset slice")
+	t.Equal(subData[0] as I64, 100 * 7 + 3 & 0xFF, "ReadBinary offset 100")
+
+	let gd = match session.GetData(0x005Fu16, 256) {
+		.Ok(d) => d
+		.Err(e) => panic e.ToString()
+	}
+	t.Equal(bytes.ToStringBytes(gd), "ISO7816-MOCK-DATA", "GetData 0xCA value")
+
+	// 10. Reset clears selection and PIN state.
+	match session.Reset() {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("Reset failed: " + e.ToString())
+	}
+	let innerAfter = session.IntoInner()
+	t.Equal(innerAfter.resetCount, 1, "reset count == 1")
+	t.Assert(!innerAfter.pinVerified, "Reset clears PIN state")
+	t.Assert(!innerAfter.pivSelected, "Reset clears PIV selection")
+	t.Assert(innerAfter.transmittedCount > 10, "multiple APDUs exchanged")
+}
+
+@Test
+fun TestPinBlockingAndZeroizeBytes(t: ^testing.Test) {
+	// ZeroizeBytes clears every byte.
+	let secret = bytes.FromStringBytes("98765432")
+	ZeroizeBytes(secret)
+	var i: I64 = 0
+	for i < secret.Len() {
+		t.Equal(secret[i] as I64, 0, "ZeroizeBytes must zero every byte")
+		i += 1
+	}
+
+	// Exhaust 3 retries -> PinBlocked (0x63C0 then 0x6983).
+	var session = CardSession[MockCardTransport].New(MockCardTransport.NewPivCard())
+	let wrong = bytes.FromStringBytes("999999")
+	match session.VerifyPivPin(wrong.AsSlice()) {
+		.Err(e) => {
+			t.Assert(e.kind == .PinInvalid, "attempt 1 PinInvalid")
+			t.Equal(e.retriesRemaining, 2, "attempt 1 retries=2")
+		}
+		.Ok(_) => t.Fail("attempt 1 should fail")
+	}
+	match session.VerifyPivPin(wrong.AsSlice()) {
+		.Err(e) => {
+			t.Assert(e.kind == .PinInvalid, "attempt 2 PinInvalid")
+			t.Equal(e.retriesRemaining, 1, "attempt 2 retries=1")
+		}
+		.Ok(_) => t.Fail("attempt 2 should fail")
+	}
+	match session.VerifyPivPin(wrong.AsSlice()) {
+		.Err(e) => {
+			t.Assert(e.kind == .PinBlocked, "attempt 3 PinBlocked")
+			t.Equal(e.retriesRemaining, 0, "attempt 3 retries=0")
+		}
+		.Ok(_) => t.Fail("attempt 3 should block")
+	}
+	match session.VerifyPivPin(bytes.FromStringBytes("123456").AsSlice()) {
+		.Err(e) => t.Assert(e.kind == .PinBlocked, "blocked card rejects even correct PIN")
+		.Ok(_) => t.Fail("blocked card must not accept PIN")
+	}
+	match session.QueryPinStatus(PIV_PIN_REF_APPLICATION) {
+		.Ok(st) => match st {
+			.Blocked => {}
+			_ => t.Fail("QueryPinStatus must report Blocked")
+		}
+		.Err(e) => t.Fail("QueryPinStatus blocked: " + e.ToString())
+	}
+}
+
+@Test
+fun TestConcurrentSessionsRaceSafety(t: ^testing.Test) {
+	let gate = Channel[I64].New(4)
+	_ = gate <- 1
+	_ = gate <- 1
+	_ = gate <- 1
+	_ = gate <- 1
+	let h0 = spawn {
+		var ok: I64 = 0
+		var iter: I64 = 0
+		for iter < 8 {
+			let tok = <-gate ?? 1
+			var sess = CardSession[MockCardTransport].New(MockCardTransport.NewPivCard())
+			match sess.Atr() {
+				.Ok(a) => {
+					if a.SupportsT1() {
+						ok += 1
+					}
+				}
+				.Err(_) => {}
+			}
+			match sess.SelectPiv() {
+				.Ok(_) => {
+					ok += 1
+				}
+				.Err(_) => {}
+			}
+			match sess.ReadPivCertificate(PIV_OBJ_CERT_AUTH) {
+				.Ok(c) => {
+					if c.summary.subjectCn == "Alice Example PIV Auth" {
+						ok += 1
+					}
+				}
+				.Err(_) => {}
+			}
+			_ = gate <- tok
+			iter += 1
+		}
+		ok
+	}
+	let h1 = spawn {
+		var ok: I64 = 0
+		var iter: I64 = 0
+		for iter < 8 {
+			let tok = <-gate ?? 1
+			var sess = CardSession[MockCardTransport].New(MockCardTransport.NewPivCard())
+			match sess.SelectPiv() {
+				.Ok(_) => {
+					ok += 1
+				}
+				.Err(_) => {}
+			}
+			match sess.ReadPivChuid() {
+				.Ok(c) => {
+					if c.guid.Len() == 16 {
+						ok += 1
+					}
+				}
+				.Err(_) => {}
+			}
+			match sess.ReadBinary(0, 300) {
+				.Ok(d) => {
+					if d.Len() == 300 {
+						ok += 1
+					}
+				}
+				.Err(_) => {}
+			}
+			_ = gate <- tok
+			iter += 1
+		}
+		ok
+	}
+	let r0 = h0.Join()
+	let r1 = h1.Join()
+	t.Equal(r0, 24, "worker 0 completed all 24 assertions")
+	t.Equal(r1, 24, "worker 1 completed all 24 assertions")
+}

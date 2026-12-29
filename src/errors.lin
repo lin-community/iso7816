@@ -1,0 +1,176 @@
+//! Structured error types for ISO 7816-3/4 smart card protocol operations.
+
+import bytes
+
+/// Classification of smart card protocol, codec, and transport failures.
+pub enum CardErrorKind {
+	InvalidApdu
+	InvalidAtr
+	InvalidTlv
+	LimitExceeded
+	TransportError
+	StatusError
+	PinInvalid
+	PinBlocked
+	Asn1Error
+	Unsupported
+}
+
+def CardErrorKind: Eq {
+	/// Returns true when both error kinds are identical.
+	pub fun Eq(self, other: CardErrorKind) -> Bool {
+		match self {
+			.InvalidApdu => match other {
+				.InvalidApdu => true
+				_ => false
+			}
+			.InvalidAtr => match other {
+				.InvalidAtr => true
+				_ => false
+			}
+			.InvalidTlv => match other {
+				.InvalidTlv => true
+				_ => false
+			}
+			.LimitExceeded => match other {
+				.LimitExceeded => true
+				_ => false
+			}
+			.TransportError => match other {
+				.TransportError => true
+				_ => false
+			}
+			.StatusError => match other {
+				.StatusError => true
+				_ => false
+			}
+			.PinInvalid => match other {
+				.PinInvalid => true
+				_ => false
+			}
+			.PinBlocked => match other {
+				.PinBlocked => true
+				_ => false
+			}
+			.Asn1Error => match other {
+				.Asn1Error => true
+				_ => false
+			}
+			.Unsupported => match other {
+				.Unsupported => true
+				_ => false
+			}
+		}
+	}
+}
+
+def CardErrorKind: ToString {
+	/// Returns a stable lowercase label for this error kind.
+	pub fun ToString(self) -> String {
+		match self {
+			.InvalidApdu => "invalid_apdu"
+			.InvalidAtr => "invalid_atr"
+			.InvalidTlv => "invalid_tlv"
+			.LimitExceeded => "limit_exceeded"
+			.TransportError => "transport_error"
+			.StatusError => "status_error"
+			.PinInvalid => "pin_invalid"
+			.PinBlocked => "pin_blocked"
+			.Asn1Error => "asn1_error"
+			.Unsupported => "unsupported"
+		}
+	}
+}
+
+/// Structured error returned by all fallible operations in `smartcard`.
+pub struct CardError {
+	pub kind: CardErrorKind
+	pub message: String
+	pub sw1: U8 = 0u8
+	pub sw2: U8 = 0u8
+	pub retriesRemaining: I64 = -1
+	pub offset: I64 = -1
+}
+
+def CardError {
+	/// Creates a new `CardError` with the given `kind` and `message`.
+	pub fun New(kind: CardErrorKind, message: String) -> CardError {
+		CardError{
+			kind: kind
+			message: message
+			sw1: 0u8
+			sw2: 0u8
+			retriesRemaining: -1
+			offset: -1
+		}
+	}
+
+	/// Creates a new `CardError` annotated with a byte offset.
+	pub fun At(kind: CardErrorKind, message: String, offset: I64) -> CardError {
+		CardError{
+			kind: kind
+			message: message
+			sw1: 0u8
+			sw2: 0u8
+			retriesRemaining: -1
+			offset: offset
+		}
+	}
+
+	/// Creates a `StatusError` carrying the card's ISO 7816-4 SW1/SW2 status word.
+	pub fun FromStatus(sw1: U8, sw2: U8, message: String) -> CardError {
+		CardError{
+			kind: .StatusError
+			message: message
+			sw1: sw1
+			sw2: sw2
+			retriesRemaining: -1
+			offset: -1
+		}
+	}
+
+	/// Creates a PIN verification error (`PinBlocked` when `retries <= 0`, otherwise `PinInvalid`).
+	pub fun PinError(retries: I64, sw1: U8, sw2: U8, message: String) -> CardError {
+		let k: CardErrorKind = if retries <= 0 {
+			.PinBlocked
+		} else {
+			.PinInvalid
+		}
+		CardError{
+			kind: k
+			message: message
+			sw1: sw1
+			sw2: sw2
+			retriesRemaining: retries
+			offset: -1
+		}
+	}
+
+	/// Creates a `TransportError` for underlying reader/transport failures.
+	pub fun Transport(message: String) -> CardError {
+		CardError.New(.TransportError, message)
+	}
+
+	/// Returns the 16-bit status word `(sw1 << 8) | sw2` when present (`0` if not a status error).
+	pub fun StatusWordU16(self) -> U16 {
+		((self.sw1 as U16) << 8u16) | (self.sw2 as U16)
+	}
+}
+
+def CardError: ToString {
+	/// Formats this error with optional byte offset, status word hex, or retry count.
+	pub fun ToString(self) -> String {
+		var prefix = self.kind.ToString()
+		if self.offset >= 0 {
+			prefix = prefix + "@" + self.offset.ToString()
+		}
+		if self.sw1 != 0u8 || self.sw2 != 0u8 {
+			let swBytes: List[U8] = [self.sw1, self.sw2]
+			prefix = prefix + "[SW=" + bytes.HexEncodeUpper(swBytes) + "]"
+		}
+		if self.retriesRemaining >= 0 {
+			prefix = prefix + "[retries=" + self.retriesRemaining.ToString() + "]"
+		}
+		prefix + ": " + self.message
+	}
+}

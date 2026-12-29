@@ -1,0 +1,303 @@
+//! Compliant NIST SP 800-73 PIV (Personal Identity Verification) public object reader.
+//!
+//! Scope: strictly standard-compliant read access to public PIV data objects
+//! (CHUID, Printed Information, and X.509 certificates parsed via `asn1`) and
+//! authorized PIN verification.
+
+import asn1
+import bytes
+
+/// PIV Application PIN reference (`P2 = 0x80` per NIST SP 800-73-4).
+pub const PIV_PIN_REF_APPLICATION: U8 = 0x80u8
+
+/// PIV Global PIN reference (`P2 = 0x00`).
+pub const PIV_PIN_REF_GLOBAL: U8 = 0x00u8
+
+/// Standard PIV PIN padded length in bytes (8 bytes padded with `0xFF`).
+pub const PIV_PIN_PADDED_LEN: I64 = 8
+
+/// Standard PIV PIN padding byte (`0xFF`).
+pub const PIV_PIN_PAD_BYTE: U8 = 0xFFu8
+
+/// NIST SP 800-73 PIV Data Object Tag IDs (passed inside BER-TLV tag `0x5C`).
+pub const PIV_OBJ_CERT_CARD_AUTH: U64 = 0x5FC101u64
+pub const PIV_OBJ_CHUID: U64 = 0x5FC102u64
+pub const PIV_OBJ_CERT_AUTH: U64 = 0x5FC105u64
+pub const PIV_OBJ_PRINTED_INFO: U64 = 0x5FC109u64
+pub const PIV_OBJ_CERT_SIGN: U64 = 0x5FC10Au64
+pub const PIV_OBJ_CERT_KEY_MGMT: U64 = 0x5FC10Bu64
+pub const PIV_OBJ_DISCOVERY: U64 = 0x7Eu64
+
+/// Outer PIV `GET DATA` wrapper BER-TLV tag (`0x53`, Discretionary Data).
+pub const PIV_TAG_DATA_OBJECT: U64 = 0x53u64
+
+/// Inner PIV certificate BER-TLV tags.
+pub const PIV_TAG_CERTIFICATE: U64 = 0x70u64
+pub const PIV_TAG_CERT_INFO: U64 = 0x71u64
+pub const PIV_TAG_ERROR_DETECTION: U64 = 0xFEu64
+
+/// Inner PIV CHUID BER-TLV tags.
+pub const PIV_CHUID_TAG_FASCN: U64 = 0x30u64
+pub const PIV_CHUID_TAG_GUID: U64 = 0x34u64
+pub const PIV_CHUID_TAG_EXPIRATION: U64 = 0x35u64
+pub const PIV_CHUID_TAG_SIGNATURE: U64 = 0x3Eu64
+
+/// Inner PIV Printed Information BER-TLV tags.
+pub const PIV_PRINTED_TAG_NAME: U64 = 0x01u64
+pub const PIV_PRINTED_TAG_AFFILIATION: U64 = 0x02u64
+pub const PIV_PRINTED_TAG_EXPIRATION: U64 = 0x04u64
+pub const PIV_PRINTED_TAG_SERIAL: U64 = 0x05u64
+pub const PIV_PRINTED_TAG_ISSUER: U64 = 0x06u64
+
+/// Returns the official 11-byte NIST SP 800-73 PIV Application Identifier (AID):
+/// `A0 00 00 03 08 00 00 10 00 01 00`.
+pub fun PivAid() -> List[U8] {
+	[0xA0u8, 0x00u8, 0x00u8, 0x03u8, 0x08u8, 0x00u8, 0x00u8, 0x10u8, 0x00u8, 0x01u8, 0x00u8]
+}
+
+/// Decoded PIV Card Holder Unique Identifier (CHUID, `5FC102`).
+pub struct PivChuid {
+	pub fascN: List[U8]
+	pub guid: List[U8]
+	pub guidHex: String
+	pub expirationDate: String
+	pub hasSignature: Bool
+	pub raw: List[U8]
+}
+
+/// Decoded PIV Printed Information object (`5FC109`).
+pub struct PivPrintedInfo {
+	pub name: String
+	pub employeeAffiliation: String
+	pub expirationDate: String
+	pub agencyCardSerial: String
+	pub issuerIdentification: String
+	pub raw: List[U8]
+}
+
+/// Decoded PIV X.509 Certificate object (e.g. `5FC105`, `5FC10A`, `5FC10B`, `5FC101`)
+/// with parsed `asn1.X509Summary`.
+pub struct PivCertificate {
+	pub objectId: U64
+	pub certDer: List[U8]
+	pub compressed: Bool
+	pub summary: asn1.X509Summary
+}
+
+/// Encodes a PIV `GET DATA` (`00 CB 3F FF`) tag-list payload (`5C <len> <objectIdBytes>`).
+pub fun EncodePivTagList(objectId: U64) -> List[U8] ! CardError {
+	let idBytes = try EncodeTagBytes(objectId)
+	let node = try TlvNode.Primitive(0x5Cu64, idBytes)
+	EncodeBerTlv(node)
+}
+
+/// Unwraps the outer PIV `0x53` Discretionary Data TLV container.
+pub fun UnwrapPivDataObject(raw: Slice[U8]) -> List[U8] ! CardError {
+	let outer = try ParseBerTlvSingle(raw)
+	if outer.tag != PIV_TAG_DATA_OBJECT {
+		return .Err(CardError.New(.InvalidTlv, "expected outer PIV 0x53 data object wrapper"))
+	}
+	.Ok(outer.value)
+}
+
+fun DecodeStrictUtf8Field(raw: List[U8], fieldName: String) -> String ! CardError {
+	if !bytes.IsValidUtf8(raw) {
+		return .Err(CardError.New(.InvalidTlv, "PIV " + fieldName + " contains invalid UTF-8 bytes"))
+	}
+	.Ok(bytes.ToStringBytes(raw))
+}
+
+/// Parses a PIV CHUID object from either a wrapped `0x53` TLV or its inner BER-TLV bytes.
+pub fun ParsePivChuid(raw: Slice[U8]) -> PivChuid ! CardError {
+	let inner = if raw.Len() > 0 && raw[0] == 0x53u8 {
+		try UnwrapPivDataObject(raw)
+	} else {
+		let copy = List[U8].WithCapacity(raw.Len())
+		bytes.AppendSlice(copy, raw)
+		copy
+	}
+	let nodes = try ParseBerTlvFlat(inner.AsSlice())
+	var fascN: List[U8] = []
+	var guid: List[U8] = []
+	var expirationDate = ""
+	var hasSig = false
+
+	match FindByTag(nodes, PIV_CHUID_TAG_FASCN) {
+		.Some(n) => {
+			fascN = n.value
+		}
+		.None => {}
+	}
+	match FindByTag(nodes, PIV_CHUID_TAG_GUID) {
+		.Some(n) => {
+			if n.value.Len() != 16 {
+				return .Err(CardError.New(.InvalidTlv, "PIV CHUID GUID (0x34) must be 16 bytes"))
+			}
+			guid = n.value
+		}
+		.None => {
+			return .Err(CardError.New(.InvalidTlv, "PIV CHUID missing required GUID (0x34)"))
+		}
+	}
+	match FindByTag(nodes, PIV_CHUID_TAG_EXPIRATION) {
+		.Some(n) => {
+			expirationDate = try DecodeStrictUtf8Field(n.value, "CHUID expiration date")
+		}
+		.None => {}
+	}
+	match FindByTag(nodes, PIV_CHUID_TAG_SIGNATURE) {
+		.Some(n) => {
+			hasSig = !n.value.IsEmpty()
+		}
+		.None => {}
+	}
+	.Ok(PivChuid{
+		fascN: fascN
+		guid: guid
+		guidHex: bytes.HexEncode(guid)
+		expirationDate: expirationDate
+		hasSignature: hasSig
+		raw: inner
+	})
+}
+
+/// Parses a PIV Printed Information object from either a wrapped `0x53` TLV or inner BER-TLV bytes.
+pub fun ParsePivPrintedInfo(raw: Slice[U8]) -> PivPrintedInfo ! CardError {
+	let inner = if raw.Len() > 0 && raw[0] == 0x53u8 {
+		try UnwrapPivDataObject(raw)
+	} else {
+		let copy = List[U8].WithCapacity(raw.Len())
+		bytes.AppendSlice(copy, raw)
+		copy
+	}
+	let nodes = try ParseBerTlvFlat(inner.AsSlice())
+	var name = ""
+	var affiliation = ""
+	var expiration = ""
+	var serial = ""
+	var issuer = ""
+
+	match FindByTag(nodes, PIV_PRINTED_TAG_NAME) {
+		.Some(n) => {
+			name = try DecodeStrictUtf8Field(n.value, "PrintedInfo name")
+		}
+		.None => {}
+	}
+	match FindByTag(nodes, PIV_PRINTED_TAG_AFFILIATION) {
+		.Some(n) => {
+			affiliation = try DecodeStrictUtf8Field(n.value, "PrintedInfo employeeAffiliation")
+		}
+		.None => {}
+	}
+	match FindByTag(nodes, PIV_PRINTED_TAG_EXPIRATION) {
+		.Some(n) => {
+			expiration = try DecodeStrictUtf8Field(n.value, "PrintedInfo expirationDate")
+		}
+		.None => {}
+	}
+	match FindByTag(nodes, PIV_PRINTED_TAG_SERIAL) {
+		.Some(n) => {
+			serial = try DecodeStrictUtf8Field(n.value, "PrintedInfo agencyCardSerial")
+		}
+		.None => {}
+	}
+	match FindByTag(nodes, PIV_PRINTED_TAG_ISSUER) {
+		.Some(n) => {
+			issuer = try DecodeStrictUtf8Field(n.value, "PrintedInfo issuerIdentification")
+		}
+		.None => {}
+	}
+	.Ok(PivPrintedInfo{
+		name: name
+		employeeAffiliation: affiliation
+		expirationDate: expiration
+		agencyCardSerial: serial
+		issuerIdentification: issuer
+		raw: inner
+	})
+}
+
+/// Parses a PIV X.509 Certificate object (`0x53` wrapper containing `0x70` DER cert and optional `0x71` CertInfo),
+/// validating and summarizing the certificate via `asn1.ParseX509Summary`.
+pub fun ParsePivCertificate(objectId: U64, raw: Slice[U8]) -> PivCertificate ! CardError {
+	let inner = if raw.Len() > 0 && raw[0] == 0x53u8 {
+		try UnwrapPivDataObject(raw)
+	} else {
+		let copy = List[U8].WithCapacity(raw.Len())
+		bytes.AppendSlice(copy, raw)
+		copy
+	}
+	let nodes = try ParseBerTlvFlat(inner.AsSlice())
+	var compressed = false
+	match FindByTag(nodes, PIV_TAG_CERT_INFO) {
+		.Some(infoNode) => {
+			if infoNode.value.Len() != 1 {
+				return .Err(CardError.New(.InvalidTlv, "PIV CertInfo (0x71) must be exactly 1 byte"))
+			}
+			let infoByte = infoNode.value[0]
+			if (infoByte & 0x01u8) != 0u8 {
+				compressed = true
+			}
+		}
+		.None => {}
+	}
+	if compressed {
+		return .Err(CardError.New(.Unsupported, "gzip-compressed PIV certificates are not supported directly"))
+	}
+	let certNode = match FindByTag(nodes, PIV_TAG_CERTIFICATE) {
+		.Some(n) => n
+		.None => {
+			return .Err(CardError.New(.InvalidTlv, "PIV certificate object missing required 0x70 certificate TLV"))
+		}
+	}
+	let summary = match asn1.ParseX509Summary(certNode.value.AsSlice()) {
+		.Ok(s) => s
+		.Err(e) => {
+			return .Err(CardError.New(.Asn1Error, "failed to parse X.509 certificate: " + e.ToString()))
+		}
+	}
+	.Ok(PivCertificate{
+		objectId: objectId
+		certDer: certNode.value
+		compressed: false
+		summary: summary
+	})
+}
+
+def[T] CardSession[T] where T: CardTransport {
+	/// Selects the standard NIST SP 800-73 PIV applet on the card.
+	pub fun SelectPiv(var self) -> ResponseApdu ! CardError {
+		let aid = PivAid()
+		self.SelectByAid(aid.AsSlice())
+	}
+
+	/// Verifies the PIV Application PIN (`P2=0x80`) using standard 8-byte `0xFF` padding.
+	pub fun VerifyPivPin(var self, pin: Slice[U8]) -> Unit ! CardError {
+		self.VerifyPinPadded(PIV_PIN_REF_APPLICATION, pin, PIV_PIN_PADDED_LEN, PIV_PIN_PAD_BYTE)
+	}
+
+	/// Reads a raw PIV data object (`00 CB 3F FF 5C <id> 00`) and unwraps the outer `0x53` TLV container.
+	pub fun ReadPivObject(var self, objectId: U64) -> List[U8] ! CardError {
+		let tagList = try EncodePivTagList(objectId)
+		let raw = try self.GetDataObject(0x3Fu8, 0xFFu8, tagList.AsSlice())
+		UnwrapPivDataObject(raw.AsSlice())
+	}
+
+	/// Reads and decodes the public PIV CHUID (`5FC102`) object.
+	pub fun ReadPivChuid(var self) -> PivChuid ! CardError {
+		let inner = try self.ReadPivObject(PIV_OBJ_CHUID)
+		ParsePivChuid(inner.AsSlice())
+	}
+
+	/// Reads and decodes the PIV Printed Information (`5FC109`) object.
+	pub fun ReadPivPrintedInfo(var self) -> PivPrintedInfo ! CardError {
+		let inner = try self.ReadPivObject(PIV_OBJ_PRINTED_INFO)
+		ParsePivPrintedInfo(inner.AsSlice())
+	}
+
+	/// Reads and parses a PIV X.509 certificate object (e.g. `PIV_OBJ_CERT_AUTH`) using `asn1`.
+	pub fun ReadPivCertificate(var self, objectId: U64) -> PivCertificate ! CardError {
+		let inner = try self.ReadPivObject(objectId)
+		ParsePivCertificate(objectId, inner.AsSlice())
+	}
+}

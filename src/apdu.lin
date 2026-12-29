@@ -1,0 +1,579 @@
+//! Compliant ISO 7816-4 APDU codec (Cases 1, 2S, 3S, 4S, 2E, 3E, 4E) and StatusWord classifier.
+
+import bytes
+
+/// Maximum short-form command data length (`Lc`) in ISO 7816-4.
+pub const MAX_SHORT_LC: I64 = 255
+
+/// Maximum short-form expected response length (`Le`) in ISO 7816-4 (encoded as `0x00`).
+pub const MAX_SHORT_LE: I64 = 256
+
+/// Maximum extended-form command data length (`Lc`) in ISO 7816-4.
+pub const MAX_EXTENDED_LC: I64 = 65535
+
+/// Maximum extended-form expected response length (`Le`) in ISO 7816-4 (encoded as `0x00 0x00`).
+pub const MAX_EXTENDED_LE: I64 = 65536
+
+/// Standard ISO 7816-4 instruction bytes.
+pub const INS_VERIFY: U8 = 0x20u8
+pub const INS_SELECT: U8 = 0xA4u8
+pub const INS_READ_BINARY: U8 = 0xB0u8
+pub const INS_GET_RESPONSE: U8 = 0xC0u8
+pub const INS_GET_DATA: U8 = 0xCAu8
+pub const INS_GET_DATA_ODD: U8 = 0xCBu8
+
+/// ISO 7816-4 Command APDU structural case classification.
+pub enum ApduCase {
+	Case1
+	Case2S
+	Case3S
+	Case4S
+	Case2E
+	Case3E
+	Case4E
+}
+
+def ApduCase: Eq {
+	/// Returns true when both APDU cases are identical.
+	pub fun Eq(self, other: ApduCase) -> Bool {
+		match self {
+			.Case1 => match other {
+				.Case1 => true
+				_ => false
+			}
+			.Case2S => match other {
+				.Case2S => true
+				_ => false
+			}
+			.Case3S => match other {
+				.Case3S => true
+				_ => false
+			}
+			.Case4S => match other {
+				.Case4S => true
+				_ => false
+			}
+			.Case2E => match other {
+				.Case2E => true
+				_ => false
+			}
+			.Case3E => match other {
+				.Case3E => true
+				_ => false
+			}
+			.Case4E => match other {
+				.Case4E => true
+				_ => false
+			}
+		}
+	}
+}
+
+def ApduCase: ToString {
+	/// Returns the standard ISO 7816-4 case name.
+	pub fun ToString(self) -> String {
+		match self {
+			.Case1 => "Case1"
+			.Case2S => "Case2S"
+			.Case3S => "Case3S"
+			.Case4S => "Case4S"
+			.Case2E => "Case2E"
+			.Case3E => "Case3E"
+			.Case4E => "Case4E"
+		}
+	}
+}
+
+/// ISO 7816-4 Command APDU supporting both short and extended length encoding.
+pub struct CommandApdu {
+	pub cla: U8
+	pub ins: U8
+	pub p1: U8
+	pub p2: U8
+	pub data: List[U8]
+	pub le: ?I64
+	pub extended: Bool
+}
+
+def CommandApdu {
+	/// Creates a Case 1 Command APDU (header only, no data, no Le).
+	pub fun New(cla: U8, ins: U8, p1: U8, p2: U8) -> CommandApdu {
+		CommandApdu{
+			cla: cla
+			ins: ins
+			p1: p1
+			p2: p2
+			data: []
+			le: .None
+			extended: false
+		}
+	}
+
+	/// Creates a Case 3 Command APDU carrying command `data` and no `Le`.
+	pub fun WithData(cla: U8, ins: U8, p1: U8, p2: U8, data: List[U8]) -> CommandApdu {
+		let ext = data.Len() > MAX_SHORT_LC
+		CommandApdu{
+			cla: cla
+			ins: ins
+			p1: p1
+			p2: p2
+			data: data
+			le: .None
+			extended: ext
+		}
+	}
+
+	/// Creates a Case 2 Command APDU expecting up to `le` response bytes.
+	pub fun WithLe(cla: U8, ins: U8, p1: U8, p2: U8, le: I64) -> CommandApdu {
+		let ext = le > MAX_SHORT_LE
+		CommandApdu{
+			cla: cla
+			ins: ins
+			p1: p1
+			p2: p2
+			data: []
+			le: .Some(le)
+			extended: ext
+		}
+	}
+
+	/// Creates a Case 4 Command APDU carrying command `data` and expecting up to `le` bytes.
+	pub fun WithDataAndLe(cla: U8, ins: U8, p1: U8, p2: U8, data: List[U8], le: I64) -> CommandApdu {
+		let ext = data.Len() > MAX_SHORT_LC || le > MAX_SHORT_LE
+		CommandApdu{
+			cla: cla
+			ins: ins
+			p1: p1
+			p2: p2
+			data: data
+			le: .Some(le)
+			extended: ext
+		}
+	}
+
+	/// Validates field bounds and returns the ISO 7816-4 APDU case.
+	pub fun Case(self) -> ApduCase ! CardError {
+		let lc = self.data.Len()
+		if lc < 0 || lc > MAX_EXTENDED_LC {
+			return .Err(CardError.New(.InvalidApdu, "command data length exceeds 65535 bytes"))
+		}
+		var hasLe = false
+		var leVal: I64 = 0
+		match self.le {
+			.Some(v) => {
+				if v <= 0 || v > MAX_EXTENDED_LE {
+					return .Err(CardError.New(.InvalidApdu, "Le must be in 1..=65536, got " + v.ToString()))
+				}
+				hasLe = true
+				leVal = v
+			}
+			.None => {}
+		}
+		if lc == 0 && !hasLe {
+			return .Ok(.Case1)
+		}
+		let useExt = self.extended || lc > MAX_SHORT_LC || (hasLe && leVal > MAX_SHORT_LE)
+		if lc == 0 && hasLe {
+			if useExt {
+				return .Ok(.Case2E)
+			}
+			return .Ok(.Case2S)
+		}
+		if lc > 0 && !hasLe {
+			if useExt {
+				return .Ok(.Case3E)
+			}
+			return .Ok(.Case3S)
+		}
+		if useExt {
+			return .Ok(.Case4E)
+		}
+		.Ok(.Case4S)
+	}
+
+	/// Encodes this Command APDU into ISO 7816-4 wire bytes.
+	pub fun Encode(self) -> List[U8] ! CardError {
+		let apduCase = try self.Case()
+		let lc = self.data.Len()
+		let leVal = match self.le {
+			.Some(v) => v
+			.None => 0
+		}
+		let out = List[U8].WithCapacity(9 + lc)
+		out.Push(self.cla)
+		out.Push(self.ins)
+		out.Push(self.p1)
+		out.Push(self.p2)
+		match apduCase {
+			.Case1 => {}
+			.Case2S => {
+				let leByte: U8 = if leVal == MAX_SHORT_LE {
+					0x00u8
+				} else {
+					leVal as U8
+				}
+				out.Push(leByte)
+			}
+			.Case3S => {
+				out.Push(lc as U8)
+				bytes.AppendList(out, self.data)
+			}
+			.Case4S => {
+				out.Push(lc as U8)
+				bytes.AppendList(out, self.data)
+				let leByte: U8 = if leVal == MAX_SHORT_LE {
+					0x00u8
+				} else {
+					leVal as U8
+				}
+				out.Push(leByte)
+			}
+			.Case2E => {
+				out.Push(0x00u8)
+				let le16: U16 = if leVal == MAX_EXTENDED_LE {
+					0u16
+				} else {
+					leVal as U16
+				}
+				bytes.AppendU16Be(out, le16)
+			}
+			.Case3E => {
+				out.Push(0x00u8)
+				bytes.AppendU16Be(out, lc as U16)
+				bytes.AppendList(out, self.data)
+			}
+			.Case4E => {
+				out.Push(0x00u8)
+				bytes.AppendU16Be(out, lc as U16)
+				bytes.AppendList(out, self.data)
+				let le16: U16 = if leVal == MAX_EXTENDED_LE {
+					0u16
+				} else {
+					leVal as U16
+				}
+				bytes.AppendU16Be(out, le16)
+			}
+		}
+		.Ok(out)
+	}
+
+	/// Strictly decodes an ISO 7816-4 wire-encoded Command APDU (Cases 1 through 4E).
+	pub fun Decode(raw: Slice[U8]) -> CommandApdu ! CardError {
+		let n = raw.Len()
+		if n < 4 {
+			return .Err(CardError.At(.InvalidApdu, "command APDU shorter than 4-byte header", 0))
+		}
+		let cla = raw[0]
+		let ins = raw[1]
+		let p1 = raw[2]
+		let p2 = raw[3]
+		if n == 4 {
+			return .Ok(CommandApdu{
+				cla: cla
+				ins: ins
+				p1: p1
+				p2: p2
+				data: []
+				le: .None
+				extended: false
+			})
+		}
+		if n == 5 {
+			let b4 = raw[4] as I64
+			let leVal = if b4 == 0 { MAX_SHORT_LE } else { b4 }
+			return .Ok(CommandApdu{
+				cla: cla
+				ins: ins
+				p1: p1
+				p2: p2
+				data: []
+				le: .Some(leVal)
+				extended: false
+			})
+		}
+		let b4 = raw[4]
+		if b4 != 0x00u8 {
+			// Short Case 3S or 4S.
+			let lc = b4 as I64
+			if n == 5 + lc {
+				let payload = List[U8].WithCapacity(lc)
+				bytes.AppendSlice(payload, raw[5..n])
+				return .Ok(CommandApdu{
+					cla: cla
+					ins: ins
+					p1: p1
+					p2: p2
+					data: payload
+					le: .None
+					extended: false
+				})
+			}
+			if n == 6 + lc {
+				let payload = List[U8].WithCapacity(lc)
+				bytes.AppendSlice(payload, raw[5..5 + lc])
+				let leByte = raw[5 + lc] as I64
+				let leVal = if leByte == 0 { MAX_SHORT_LE } else { leByte }
+				return .Ok(CommandApdu{
+					cla: cla
+					ins: ins
+					p1: p1
+					p2: p2
+					data: payload
+					le: .Some(leVal)
+					extended: false
+				})
+			}
+			return .Err(CardError.At(.InvalidApdu, "short APDU length mismatch: expected 5+Lc or 6+Lc", 4))
+		}
+		// Extended APDU: raw[4] == 0x00 and n >= 6.
+		if n == 6 {
+			return .Err(CardError.At(.InvalidApdu, "truncated extended APDU header (6 bytes)", 4))
+		}
+		if n == 7 {
+			let le16 = match bytes.ReadU16BeSlice(raw, 5) {
+				.Ok(v) => v as I64
+				.Err(e) => {
+					return .Err(CardError.At(.InvalidApdu, e.ToString(), 5))
+				}
+			}
+			let leVal = if le16 == 0 { MAX_EXTENDED_LE } else { le16 }
+			return .Ok(CommandApdu{
+				cla: cla
+				ins: ins
+				p1: p1
+				p2: p2
+				data: []
+				le: .Some(leVal)
+				extended: true
+			})
+		}
+		let lc16 = match bytes.ReadU16BeSlice(raw, 5) {
+			.Ok(v) => v as I64
+			.Err(e) => {
+				return .Err(CardError.At(.InvalidApdu, e.ToString(), 5))
+			}
+		}
+		if lc16 == 0 {
+			return .Err(CardError.At(.InvalidApdu, "extended APDU Lc cannot be zero when command data is present", 5))
+		}
+		if n == 7 + lc16 {
+			let payload = List[U8].WithCapacity(lc16)
+			bytes.AppendSlice(payload, raw[7..n])
+			return .Ok(CommandApdu{
+				cla: cla
+				ins: ins
+				p1: p1
+				p2: p2
+				data: payload
+				le: .None
+				extended: true
+			})
+		}
+		if n == 9 + lc16 {
+			let payload = List[U8].WithCapacity(lc16)
+			bytes.AppendSlice(payload, raw[7..7 + lc16])
+			let le16 = match bytes.ReadU16BeSlice(raw, 7 + lc16) {
+				.Ok(v) => v as I64
+				.Err(e) => {
+					return .Err(CardError.At(.InvalidApdu, e.ToString(), 7 + lc16))
+				}
+			}
+			let leVal = if le16 == 0 { MAX_EXTENDED_LE } else { le16 }
+			return .Ok(CommandApdu{
+				cla: cla
+				ins: ins
+				p1: p1
+				p2: p2
+				data: payload
+				le: .Some(leVal)
+				extended: true
+			})
+		}
+		.Err(CardError.At(.InvalidApdu, "extended APDU length mismatch: expected 7+Lc or 9+Lc", 5))
+	}
+}
+
+/// Classification of ISO 7816-4 Response APDU status words (SW1/SW2).
+pub enum StatusWord {
+	Ok
+	MoreData(U8)
+	WarningNvmUnchanged(U8)
+	WarningNvmChanged(U8)
+	PinRetriesRemaining(U8)
+	WrongLength
+	LogicalChannelNotSupported
+	SecureMessagingNotSupported
+	SecurityStatusNotSatisfied
+	AuthMethodBlocked
+	ConditionsNotSatisfied
+	CommandNotAllowed
+	IncorrectData
+	FunctionNotSupported
+	FileNotFound
+	RecordNotFound
+	IncorrectP1P2
+	ReferencedDataNotFound
+	WrongP1P2
+	WrongLe(U8)
+	InsNotSupported
+	ClaNotSupported
+	Unknown(U16)
+}
+
+/// Classifies an ISO 7816-4 `(sw1, sw2)` status word pair.
+pub fun ClassifyStatusWord(sw1: U8, sw2: U8) -> StatusWord {
+	let sw: U16 = ((sw1 as U16) << 8u16) | (sw2 as U16)
+	if sw == 0x9000u16 {
+		return .Ok
+	}
+	if sw1 == 0x61u8 {
+		return .MoreData(sw2)
+	}
+	if sw1 == 0x62u8 {
+		return .WarningNvmUnchanged(sw2)
+	}
+	if sw1 == 0x63u8 {
+		if (sw2 & 0xF0u8) == 0xC0u8 {
+			return .PinRetriesRemaining(sw2 & 0x0Fu8)
+		}
+		return .WarningNvmChanged(sw2)
+	}
+	if sw1 == 0x6Cu8 {
+		return .WrongLe(sw2)
+	}
+	if sw == 0x6700u16 {
+		return .WrongLength
+	}
+	if sw == 0x6881u16 {
+		return .LogicalChannelNotSupported
+	}
+	if sw == 0x6882u16 {
+		return .SecureMessagingNotSupported
+	}
+	if sw == 0x6982u16 {
+		return .SecurityStatusNotSatisfied
+	}
+	if sw == 0x6983u16 {
+		return .AuthMethodBlocked
+	}
+	if sw == 0x6985u16 {
+		return .ConditionsNotSatisfied
+	}
+	if sw == 0x6986u16 {
+		return .CommandNotAllowed
+	}
+	if sw == 0x6A80u16 {
+		return .IncorrectData
+	}
+	if sw == 0x6A81u16 {
+		return .FunctionNotSupported
+	}
+	if sw == 0x6A82u16 {
+		return .FileNotFound
+	}
+	if sw == 0x6A83u16 {
+		return .RecordNotFound
+	}
+	if sw == 0x6A86u16 {
+		return .IncorrectP1P2
+	}
+	if sw == 0x6A88u16 {
+		return .ReferencedDataNotFound
+	}
+	if sw == 0x6B00u16 {
+		return .WrongP1P2
+	}
+	if sw == 0x6D00u16 {
+		return .InsNotSupported
+	}
+	if sw == 0x6E00u16 {
+		return .ClaNotSupported
+	}
+	.Unknown(sw)
+}
+
+def StatusWord: ToString {
+	/// Returns a human-readable description of this status word.
+	pub fun ToString(self) -> String {
+		match self {
+			.Ok => "OK (9000)"
+			.MoreData(rem) => "MoreData (61, remaining=" + (rem as I64).ToString() + ")"
+			.WarningNvmUnchanged(code) => "WarningNvmUnchanged (62, code=" + (code as I64).ToString() + ")"
+			.WarningNvmChanged(code) => "WarningNvmChanged (63, code=" + (code as I64).ToString() + ")"
+			.PinRetriesRemaining(rem) => "PinRetriesRemaining (" + (rem as I64).ToString() + ")"
+			.WrongLength => "WrongLength (6700)"
+			.LogicalChannelNotSupported => "LogicalChannelNotSupported (6881)"
+			.SecureMessagingNotSupported => "SecureMessagingNotSupported (6882)"
+			.SecurityStatusNotSatisfied => "SecurityStatusNotSatisfied (6982)"
+			.AuthMethodBlocked => "AuthMethodBlocked (6983)"
+			.ConditionsNotSatisfied => "ConditionsNotSatisfied (6985)"
+			.CommandNotAllowed => "CommandNotAllowed (6986)"
+			.IncorrectData => "IncorrectData (6A80)"
+			.FunctionNotSupported => "FunctionNotSupported (6A81)"
+			.FileNotFound => "FileNotFound (6A82)"
+			.RecordNotFound => "RecordNotFound (6A83)"
+			.IncorrectP1P2 => "IncorrectP1P2 (6A86)"
+			.ReferencedDataNotFound => "ReferencedDataNotFound (6A88)"
+			.WrongP1P2 => "WrongP1P2 (6B00)"
+			.WrongLe(expected) => "WrongLe (6C, expected=" + (expected as I64).ToString() + ")"
+			.InsNotSupported => "InsNotSupported (6D00)"
+			.ClaNotSupported => "ClaNotSupported (6E00)"
+			.Unknown(sw) => {
+				let swBytes: List[U8] = [((sw >> 8u16) & 0xFFu16) as U8, (sw & 0xFFu16) as U8]
+				"Unknown (" + bytes.HexEncodeUpper(swBytes) + ")"
+			}
+		}
+	}
+}
+
+/// Decoded ISO 7816-4 Response APDU containing optional response payload and SW1/SW2.
+pub struct ResponseApdu {
+	pub data: List[U8]
+	pub sw1: U8
+	pub sw2: U8
+}
+
+def ResponseApdu {
+	/// Constructs a `ResponseApdu` from payload bytes and SW1/SW2.
+	pub fun New(data: List[U8], sw1: U8, sw2: U8) -> ResponseApdu {
+		ResponseApdu{ data: data; sw1: sw1; sw2: sw2 }
+	}
+
+	/// Decodes a raw Response APDU byte slice (minimum 2 bytes for SW1/SW2).
+	pub fun Decode(raw: Slice[U8]) -> ResponseApdu ! CardError {
+		let n = raw.Len()
+		if n < 2 {
+			return .Err(CardError.At(.InvalidApdu, "response APDU shorter than 2 bytes", 0))
+		}
+		let payloadLen = n - 2
+		let payload = List[U8].WithCapacity(payloadLen)
+		if payloadLen > 0 {
+			bytes.AppendSlice(payload, raw[0..payloadLen])
+		}
+		.Ok(ResponseApdu{ data: payload; sw1: raw[n - 2]; sw2: raw[n - 1] })
+	}
+
+	/// Encodes this Response APDU back into wire bytes (`data || SW1 || SW2`).
+	pub fun Encode(self) -> List[U8] {
+		let out = List[U8].WithCapacity(self.data.Len() + 2)
+		bytes.AppendList(out, self.data)
+		out.Push(self.sw1)
+		out.Push(self.sw2)
+		out
+	}
+
+	/// Returns the 16-bit status word `(sw1 << 8) | sw2`.
+	pub fun Sw(self) -> U16 {
+		((self.sw1 as U16) << 8u16) | (self.sw2 as U16)
+	}
+
+	/// Classifies the response status word.
+	pub fun Status(self) -> StatusWord {
+		ClassifyStatusWord(self.sw1, self.sw2)
+	}
+
+	/// Returns true when the status word is `0x9000` (normal completion).
+	pub fun IsOk(self) -> Bool {
+		self.sw1 == 0x90u8 && self.sw2 == 0x00u8
+	}
+}
