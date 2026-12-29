@@ -263,6 +263,10 @@ def CommandApdu {
 		if n < 4 {
 			return .Err(CardError.At(.InvalidApdu, "command APDU shorter than 4-byte header", 0))
 		}
+		// Maximum valid extended Case 4E Command APDU is 4 (CLA/INS/P1/P2) + 3 (0x00 + Lc16) + 65535 + 2 (Le16) = 65544 bytes.
+		if n > MAX_EXTENDED_LC + 9 {
+			return .Err(CardError.At(.LimitExceeded, "command APDU exceeds ISO 7816-4 maximum of 65544 bytes", MAX_EXTENDED_LC + 9))
+		}
 		let cla = raw[0]
 		let ins = raw[1]
 		let p1 = raw[2]

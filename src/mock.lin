@@ -58,14 +58,14 @@ pub fun DefaultMockPivAtr() -> List[U8] {
 	prefix
 }
 
-fun BuildMockSpkiDer() -> List[U8] {
+fun BuildMockSpkiDer() -> List[U8] ! CardError {
 	let ecOid = match asn1.EncodeOidTlv(asn1.OID_EC_PUBLIC_KEY) {
 		.Ok(v) => v
-		.Err(e) => panic ("mock ec oid: " + e.ToString())
+		.Err(e) => return .Err(CardError.New(.Asn1Error, "mock ec oid: " + e.ToString()))
 	}
 	let curveOid = match asn1.EncodeOidTlv(asn1.OID_SECP256R1) {
 		.Ok(v) => v
-		.Err(e) => panic ("mock curve oid: " + e.ToString())
+		.Err(e) => return .Err(CardError.New(.Asn1Error, "mock curve oid: " + e.ToString()))
 	}
 	let algBody: List[U8] = []
 	bytes.AppendList(algBody, ecOid)
@@ -84,12 +84,11 @@ fun BuildMockSpkiDer() -> List[U8] {
 	let body: List[U8] = []
 	bytes.AppendList(body, algSeq)
 	bytes.AppendList(body, pubBits)
-	asn1.EncodeSequence(body.AsSlice())
+	.Ok(asn1.EncodeSequence(body.AsSlice()))
 }
 
-/// Builds a deterministic DER-encoded X.509 v3 PIV authentication test certificate using `asn1`.
-pub fun BuildMockPivCertDer(subjectCn: String) -> List[U8] {
-	let spki = BuildMockSpkiDer()
+fun BuildMockPivCertDerFallible(subjectCn: String) -> List[U8] ! CardError {
+	let spki = try BuildMockSpkiDer()
 	let serial: List[U8] = [0x01u8, 0x23u8, 0x45u8, 0x67u8, 0x89u8]
 	let sans: List[String] = ["piv-user.example.com"]
 	match asn1.BuildSelfSignedCertDer(
@@ -113,27 +112,28 @@ pub fun BuildMockPivCertDer(subjectCn: String) -> List[U8] {
 			.Ok(sig)
 		},
 	) {
+		.Ok(der) => .Ok(der)
+		.Err(e) => .Err(CardError.New(.Asn1Error, "mock piv cert: " + e.ToString()))
+	}
+}
+
+/// Builds a deterministic DER-encoded X.509 v3 PIV authentication test certificate using `asn1`.
+///
+/// Returns an empty list if `subjectCn` cannot be encoded into a valid certificate.
+pub fun BuildMockPivCertDer(subjectCn: String) -> List[U8] {
+	match BuildMockPivCertDerFallible(subjectCn) {
 		.Ok(der) => der
-		.Err(e) => panic ("mock piv cert: " + e.ToString())
+		.Err(_) => []
 	}
 }
 
-fun WrapPiv53(innerNodes: List[TlvNode]) -> List[U8] {
-	let innerBytes = match EncodeBerTlvList(innerNodes) {
-		.Ok(v) => v
-		.Err(e) => panic ("mock piv inner tlv: " + e.ToString())
-	}
-	let outer = match TlvNode.Primitive(PIV_TAG_DATA_OBJECT, innerBytes) {
-		.Ok(n) => n
-		.Err(e) => panic ("mock piv 53 node: " + e.ToString())
-	}
-	match EncodeBerTlv(outer) {
-		.Ok(v) => v
-		.Err(e) => panic ("mock piv 53 encode: " + e.ToString())
-	}
+fun WrapPiv53(innerNodes: List[TlvNode]) -> List[U8] ! CardError {
+	let innerBytes = try EncodeBerTlvList(innerNodes)
+	let outer = try TlvNode.Primitive(PIV_TAG_DATA_OBJECT, innerBytes)
+	EncodeBerTlv(outer)
 }
 
-fun BuildDefaultChuidObject() -> List[U8] {
+fun BuildDefaultChuidObject() -> List[U8] ! CardError {
 	let fascN: List[U8] = [0xD4u8, 0xE7u8, 0x39u8, 0xDAu8, 0x73u8, 0x9Cu8, 0xEDu8, 0x39u8]
 	let guid: List[U8] = [
 		0x01u8, 0x23u8, 0x45u8, 0x67u8, 0x89u8, 0xABu8, 0xCDu8, 0xEFu8, 0x10u8, 0x32u8, 0x54u8,
@@ -141,71 +141,29 @@ fun BuildDefaultChuidObject() -> List[U8] {
 	]
 	let exp = bytes.FromStringBytes("20301231")
 	let sig: List[U8] = [0x30u8, 0x06u8, 0x02u8, 0x01u8, 0x01u8, 0x02u8, 0x01u8, 0x02u8]
-	let nFascn = match TlvNode.Raw(PIV_CHUID_TAG_FASCN, fascN) {
-		.Ok(n) => n
-		.Err(e) => panic e.ToString()
-	}
-	let nGuid = match TlvNode.Raw(PIV_CHUID_TAG_GUID, guid) {
-		.Ok(n) => n
-		.Err(e) => panic e.ToString()
-	}
-	let nExp = match TlvNode.Raw(PIV_CHUID_TAG_EXPIRATION, exp) {
-		.Ok(n) => n
-		.Err(e) => panic e.ToString()
-	}
-	let nSig = match TlvNode.Raw(PIV_CHUID_TAG_SIGNATURE, sig) {
-		.Ok(n) => n
-		.Err(e) => panic e.ToString()
-	}
-	let nLrc = match TlvNode.Raw(PIV_TAG_ERROR_DETECTION, []) {
-		.Ok(n) => n
-		.Err(e) => panic e.ToString()
-	}
+	let nFascn = try TlvNode.Raw(PIV_CHUID_TAG_FASCN, fascN)
+	let nGuid = try TlvNode.Raw(PIV_CHUID_TAG_GUID, guid)
+	let nExp = try TlvNode.Raw(PIV_CHUID_TAG_EXPIRATION, exp)
+	let nSig = try TlvNode.Raw(PIV_CHUID_TAG_SIGNATURE, sig)
+	let nLrc = try TlvNode.Raw(PIV_TAG_ERROR_DETECTION, [])
 	WrapPiv53([nFascn, nGuid, nExp, nSig, nLrc])
 }
 
-fun BuildDefaultPrintedInfoObject() -> List[U8] {
-	let nName = match TlvNode.Primitive(PIV_PRINTED_TAG_NAME, bytes.FromStringBytes("Alice Example")) {
-		.Ok(n) => n
-		.Err(e) => panic e.ToString()
-	}
-	let nAff = match TlvNode.Primitive(PIV_PRINTED_TAG_AFFILIATION, bytes.FromStringBytes("Engineering")) {
-		.Ok(n) => n
-		.Err(e) => panic e.ToString()
-	}
-	let nExp = match TlvNode.Primitive(PIV_PRINTED_TAG_EXPIRATION, bytes.FromStringBytes("2030DEC31")) {
-		.Ok(n) => n
-		.Err(e) => panic e.ToString()
-	}
-	let nSerial = match TlvNode.Primitive(PIV_PRINTED_TAG_SERIAL, bytes.FromStringBytes("SN-9001")) {
-		.Ok(n) => n
-		.Err(e) => panic e.ToString()
-	}
-	let nIssuer = match TlvNode.Primitive(PIV_PRINTED_TAG_ISSUER, bytes.FromStringBytes("Lin Community Org")) {
-		.Ok(n) => n
-		.Err(e) => panic e.ToString()
-	}
-	let nLrc = match TlvNode.Raw(PIV_TAG_ERROR_DETECTION, []) {
-		.Ok(n) => n
-		.Err(e) => panic e.ToString()
-	}
+fun BuildDefaultPrintedInfoObject() -> List[U8] ! CardError {
+	let nName = try TlvNode.Primitive(PIV_PRINTED_TAG_NAME, bytes.FromStringBytes("Alice Example"))
+	let nAff = try TlvNode.Primitive(PIV_PRINTED_TAG_AFFILIATION, bytes.FromStringBytes("Engineering"))
+	let nExp = try TlvNode.Primitive(PIV_PRINTED_TAG_EXPIRATION, bytes.FromStringBytes("2030DEC31"))
+	let nSerial = try TlvNode.Primitive(PIV_PRINTED_TAG_SERIAL, bytes.FromStringBytes("SN-9001"))
+	let nIssuer = try TlvNode.Primitive(PIV_PRINTED_TAG_ISSUER, bytes.FromStringBytes("Lin Community Org"))
+	let nLrc = try TlvNode.Raw(PIV_TAG_ERROR_DETECTION, [])
 	WrapPiv53([nName, nAff, nExp, nSerial, nIssuer, nLrc])
 }
 
-fun BuildDefaultAuthCertObject() -> List[U8] {
-	let certDer = BuildMockPivCertDer("Alice Example PIV Auth")
-	let nCert = match TlvNode.Raw(PIV_TAG_CERTIFICATE, certDer) {
-		.Ok(n) => n
-		.Err(e) => panic e.ToString()
-	}
-	let nInfo = match TlvNode.Raw(PIV_TAG_CERT_INFO, [0x00u8]) {
-		.Ok(n) => n
-		.Err(e) => panic e.ToString()
-	}
-	let nLrc = match TlvNode.Raw(PIV_TAG_ERROR_DETECTION, []) {
-		.Ok(n) => n
-		.Err(e) => panic e.ToString()
-	}
+fun BuildDefaultAuthCertObject() -> List[U8] ! CardError {
+	let certDer = try BuildMockPivCertDerFallible("Alice Example PIV Auth")
+	let nCert = try TlvNode.Raw(PIV_TAG_CERTIFICATE, certDer)
+	let nInfo = try TlvNode.Raw(PIV_TAG_CERT_INFO, [0x00u8])
+	let nLrc = try TlvNode.Raw(PIV_TAG_ERROR_DETECTION, [])
 	WrapPiv53([nCert, nInfo, nLrc])
 }
 
@@ -224,6 +182,18 @@ def MockCardTransport {
 	/// 3 retries, chunked `0x61xx` certificate responses (`maxChunkSize = 128`), and PIN-protected Printed Info.
 	pub fun NewPivCard() -> MockCardTransport {
 		let pinPadded: List[U8] = [b'1', b'2', b'3', b'4', b'5', b'6', 0xFFu8, 0xFFu8]
+		let chuid: List[U8] = match BuildDefaultChuidObject() {
+			.Ok(v) => v
+			.Err(_) => []
+		}
+		let printed: List[U8] = match BuildDefaultPrintedInfoObject() {
+			.Ok(v) => v
+			.Err(_) => []
+		}
+		let authCert: List[U8] = match BuildDefaultAuthCertObject() {
+			.Ok(v) => v
+			.Err(_) => []
+		}
 		MockCardTransport{
 			atrBytes: DefaultMockPivAtr()
 			expectedPinPadded: pinPadded
@@ -238,9 +208,9 @@ def MockCardTransport {
 			binaryFile: BuildDefaultBinaryFile()
 			getDataTag: 0x005Fu16
 			getDataValue: bytes.FromStringBytes("ISO7816-MOCK-DATA")
-			chuidObject: BuildDefaultChuidObject()
-			printedInfoObject: BuildDefaultPrintedInfoObject()
-			authCertObject: BuildDefaultAuthCertObject()
+			chuidObject: chuid
+			printedInfoObject: printed
+			authCertObject: authCert
 			transmittedCount: 0
 			resetCount: 0
 			pendingResponse: []
@@ -250,10 +220,15 @@ def MockCardTransport {
 	}
 
 	fun RespondWithData(var self, data: List[U8], requestedLe: I64) -> List[U8] {
-		let chunkLimit = if self.maxChunkSize > 0 && self.maxChunkSize < requestedLe {
-			self.maxChunkSize
+		let safeLe = if requestedLe <= 0 {
+			MAX_SHORT_LE
 		} else {
 			requestedLe
+		}
+		let chunkLimit = if self.maxChunkSize > 0 && self.maxChunkSize < safeLe {
+			self.maxChunkSize
+		} else {
+			safeLe
 		}
 		if data.Len() <= chunkLimit {
 			self.pendingResponse = []

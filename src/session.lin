@@ -190,7 +190,7 @@ def[T] CardSession[T] where T: CardTransport {
 			let getRespCmd = CommandApdu.WithLe(current.cla & 0x03u8, INS_GET_RESPONSE, 0x00u8, 0x00u8, nextLe)
 			let wire = try getRespCmd.Encode()
 			let nextResp = try self.TransmitRaw(wire.AsSlice())
-			if assembled.Len() + nextResp.data.Len() > self.config.maxResponseBytes {
+			if nextResp.data.Len() > self.config.maxResponseBytes - assembled.Len() {
 				return .Err(CardError.New(.LimitExceeded, "chained card response exceeds maxResponseBytes limit"))
 			}
 			bytes.AppendList(assembled, nextResp.data)
@@ -232,7 +232,7 @@ def[T] CardSession[T] where T: CardTransport {
 		if length > self.config.maxResponseBytes {
 			return .Err(CardError.New(.LimitExceeded, "READ BINARY length exceeds maxResponseBytes"))
 		}
-		if offset + length > 32767 {
+		if offset > 32767 || length > 32767 - offset {
 			return .Err(CardError.New(.InvalidApdu, "READ BINARY offset+length exceeds 15-bit ISO 7816-4 addressing (32767)"))
 		}
 		let out = List[U8].WithCapacity(length)

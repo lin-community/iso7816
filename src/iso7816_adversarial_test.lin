@@ -322,3 +322,33 @@ fun TestAdversarialChainingLoopsAndTransportFaults(t: ^testing.Test) {
 		.Err(e) => t.Assert(e.kind == .InvalidApdu, "empty PIN -> InvalidApdu")
 	}
 }
+
+@Test
+fun TestZeroPanicMockAndBoundsHardening(t: ^testing.Test) {
+	// 1. Oversized Command APDU (> 65544 bytes) rejected cleanly with LimitExceeded.
+	let huge = List[U8].WithCapacity(MAX_EXTENDED_LC + 16)
+	var i: I64 = 0
+	for i < MAX_EXTENDED_LC + 10 {
+		huge.Push(0x00u8)
+		i += 1
+	}
+	match CommandApdu.Decode(huge.AsSlice()) {
+		.Ok(_) => t.Fail("oversized command APDU must fail")
+		.Err(e) => t.Assert(e.kind == .LimitExceeded, "oversized APDU -> LimitExceeded")
+	}
+
+	// 2. Integer-overflowing ReadBinary(I64.MAX, 1) must fail cleanly instead of wrapping.
+	var sess = CardSession[MockCardTransport].New(MockCardTransport.NewPivCard())
+	match sess.ReadBinary(I64.MAX, 1) {
+		.Ok(_) => t.Fail("overflowing ReadBinary offset must fail")
+		.Err(e) => t.Assert(e.kind == .InvalidApdu, "overflow offset -> InvalidApdu")
+	}
+
+	// 3. Mock builders produce valid DER and PIV payloads without panicking.
+	let certDer = BuildMockPivCertDer("Hardened Mock User")
+	t.Assert(certDer.Len() > 64, "mock PIV cert DER should be non-empty")
+	let mock = MockCardTransport.NewPivCard()
+	t.Assert(mock.chuidObject.Len() > 16)
+	t.Assert(mock.printedInfoObject.Len() > 16)
+	t.Assert(mock.authCertObject.Len() > 64)
+}

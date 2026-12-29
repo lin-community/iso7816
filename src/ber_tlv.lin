@@ -424,7 +424,7 @@ fun ParseBerTlvRange(
 			if numBytes > 4 {
 				return .Err(CardError.At(.InvalidTlv, "oversized BER-TLV length encoding (> 4 length octets)", pos - 1))
 			}
-			if pos + numBytes > end {
+			if numBytes > end - pos {
 				return .Err(CardError.At(.InvalidTlv, "truncated BER-TLV multi-byte length", pos))
 			}
 			if data[pos] == 0x00u8 {
@@ -549,7 +549,7 @@ pub fun ParseBerTlvFlatWithLimits(data: Slice[U8], limits: BerTlvLimits) -> List
 			if numBytes > 4 {
 				return .Err(CardError.At(.InvalidTlv, "oversized BER-TLV length encoding (> 4 length octets)", pos - 1))
 			}
-			if pos + numBytes > end {
+			if numBytes > end - pos {
 				return .Err(CardError.At(.InvalidTlv, "truncated BER-TLV multi-byte length", pos))
 			}
 			if data[pos] == 0x00u8 {

@@ -1,0 +1,173 @@
+# Lin Programming Language — LLM Reference (lin 0.22.0-rc.1)
+
+> Auto-generated directly from the compiler's embedded prelude SSOT and source ASTs (`lin doc --format llms`).
+
+## Syntax & Anti-Hallucination Quick Reference
+- **Declarations**: `fun Name(a: I64, b: String) -> I64 { ... }`, `let x = 1` (immutable), `var y = 2` (mutable), `const N = 10`. Visibility: `pub`, `internal`, or private by default. No `fn`, `mut`, `:=`, or mandatory semicolons.
+- **Methods & Traits**: `def Point { pub fun Len(self) -> F64 { ... }; pub fun Move(var self, dx: F64) { ... } }` and `def Point: ToString { ... }` (use `def`, NOT `impl`).
+- **Types & Generics**: `I8/I16/I32/I64/I128/ISize`, `U8/U16/U32/U64/U128/USize`, `F16/F32/F64`, `Bool`, `Char`, `String`, `Unit` (`F16`/`I128`/`U128` are non-FFI-safe across `@Extern`/`@Export`). Generics use brackets: `List[T]`, `Map[K, V]`, `Set[T]`, `?T` (`Option[T]`), `T ! E` (`Result[T, E]`), `^T` (heap ref), `*T` (unsafe raw ptr).
+- **Literals & Strings**: list `[1, 2]`, map `["k": 1]`, empty map `[:]`, struct `Point{ x: 1; y: 2 }` (separate inline fields with `;` or newlines, NOT `,`), byte literal `b'a'`, string interpolation `"hi ${name}"`, multiline indent-stripped `"""..."""` (content begins on next line), and raw strings `#"no "escape""#` / `#"""..."""#`.
+- **Control Flow**: `if cond { ... } else { ... }`, `if let .Some(v) = opt { ... }`, `for x in xs { ... }`, `for cond { ... }` (NO `while` keyword), `match v { .Ok(x) => x; .Err(e) => ... }`, `defer { ... }`.
+- **Error Handling**: `Result[T, E]` is written `T ! E` with `.Ok(v)` / `.Err(e)`. Propagate errors with prefix `try expr` (NOT postfix `?`). Coalesce `?T` with `opt ?? fallback`.
+- **Concurrency**: `let tk = spawn { ... }; tk.Join()`, `Channel[T].New(cap)` (`ch <- v`, `<-ch`), `Mutex[T].New(init)` (`.With[R]((st) => ...)` / `.Get()` / `.Set(v)`).
+- **Attributes & Testing**: `@Test fun TestFoo(t: ^testing.Test)`, `@Bench fun BenchFoo(b: ^testing.Bench)`, `@Derive(.Ord, .ToString)`, `@When(BuildTarget.OS == .Windows)`, `@file:When(...)`, `@Embed("file")`, `@Extern("sym", abi: "c")`.
+- **Machine-Readable CLI**: `lin check --format json`, `lin build --format json`, `lin test --format json`, `lin inspect --format json`, `lin targets --format json`, `lin doc --format llms`, `lin mcp`.
+
+## Module `iso7816`
+Compliant ISO 7816-4 APDU codec (Cases 1, 2S, 3S, 4S, 2E, 3E, 4E) and StatusWord classifier.
+- `pub const MAX_SHORT_LC: I64` — Maximum short-form command data length (`Lc`) in ISO 7816-4.
+- `pub const MAX_SHORT_LE: I64` — Maximum short-form expected response length (`Le`) in ISO 7816-4 (encoded as `0x00`).
+- `pub const MAX_EXTENDED_LC: I64` — Maximum extended-form command data length (`Lc`) in ISO 7816-4.
+- `pub const MAX_EXTENDED_LE: I64` — Maximum extended-form expected response length (`Le`) in ISO 7816-4 (encoded as `0x00 0x00`).
+- `pub const INS_VERIFY: U8` — Standard ISO 7816-4 instruction bytes.
+- `pub const INS_SELECT: U8` — Standard ISO 7816-4 instruction bytes.
+- `pub const INS_READ_BINARY: U8` — Standard ISO 7816-4 instruction bytes.
+- `pub const INS_GET_RESPONSE: U8` — Standard ISO 7816-4 instruction bytes.
+- `pub const INS_GET_DATA: U8`
+- `pub const INS_GET_DATA_ODD: U8`
+- `pub enum ApduCase { Case1 Case2S Case3S Case4S Case2E Case3E Case4E }` — ISO 7816-4 Command APDU structural case classification.
+- `pub fun ApduCase.Eq(self, other: ApduCase) -> Bool` — Returns true when both APDU cases are identical.
+- `pub fun ApduCase.ToString(self) -> String` — Returns the standard ISO 7816-4 case name.
+- `pub struct CommandApdu { pub cla: U8 pub ins: U8 pub p1: U8 pub p2: U8 pub data: List[U8] pub le: Option[I64] pub extended: Bool }` — ISO 7816-4 Command APDU supporting both short and extended length encoding.
+- `pub fun CommandApdu.New(cla: U8, ins: U8, p1: U8, p2: U8) -> CommandApdu` — Creates a Case 1 Command APDU (header only, no data, no Le).
+- `pub fun CommandApdu.WithData(cla: U8, ins: U8, p1: U8, p2: U8, data: List[U8]) -> CommandApdu` — Creates a Case 3 Command APDU carrying command `data` and no `Le`.
+- `pub fun CommandApdu.WithLe(cla: U8, ins: U8, p1: U8, p2: U8, le: I64) -> CommandApdu` — Creates a Case 2 Command APDU expecting up to `le` response bytes.
+- `pub fun CommandApdu.WithDataAndLe(cla: U8, ins: U8, p1: U8, p2: U8, data: List[U8], le: I64) -> CommandApdu` — Creates a Case 4 Command APDU carrying command `data` and expecting up to `le` bytes.
+- `pub fun CommandApdu.Case(self) -> Result[ApduCase,CardError]` — Validates field bounds and returns the ISO 7816-4 APDU case.
+- `pub fun CommandApdu.Encode(self) -> Result[List[U8],CardError]` — Encodes this Command APDU into ISO 7816-4 wire bytes.
+- `pub fun CommandApdu.Decode(raw: Slice[U8]) -> Result[CommandApdu,CardError]` — Strictly decodes an ISO 7816-4 wire-encoded Command APDU (Cases 1 through 4E).
+- `pub enum StatusWord { Ok MoreData(U8) WarningNvmUnchanged(U8) WarningNvmChanged(U8) PinRetriesRemaining(U8) WrongLength LogicalChannelNotSupported SecureMessagingNotSupported SecurityStatusNotSatisfied AuthMethodBlocked ConditionsNotSatisfied CommandNotAllowed IncorrectData FunctionNotSupported FileNotFound RecordNotFound IncorrectP1P2 ReferencedDataNotFound WrongP1P2 WrongLe(U8) InsNotSupported ClaNotSupported Unknown(U16) }` — Classification of ISO 7816-4 Response APDU status words (SW1/SW2).
+- `pub fun ClassifyStatusWord(sw1: U8, sw2: U8) -> StatusWord` — Classifies an ISO 7816-4 `(sw1, sw2)` status word pair.
+- `pub fun StatusWord.ToString(self) -> String` — Returns a human-readable description of this status word.
+- `pub struct ResponseApdu { pub data: List[U8] pub sw1: U8 pub sw2: U8 }` — Decoded ISO 7816-4 Response APDU containing optional response payload and SW1/SW2.
+- `pub fun ResponseApdu.New(data: List[U8], sw1: U8, sw2: U8) -> ResponseApdu` — Constructs a `ResponseApdu` from payload bytes and SW1/SW2.
+- `pub fun ResponseApdu.Decode(raw: Slice[U8]) -> Result[ResponseApdu,CardError]` — Decodes a raw Response APDU byte slice (minimum 2 bytes for SW1/SW2).
+- `pub fun ResponseApdu.Encode(self) -> List[U8]` — Encodes this Response APDU back into wire bytes (`data || SW1 || SW2`).
+- `pub fun ResponseApdu.Sw(self) -> U16` — Returns the 16-bit status word `(sw1 << 8) | sw2`.
+- `pub fun ResponseApdu.Status(self) -> StatusWord` — Classifies the response status word.
+- `pub fun ResponseApdu.IsOk(self) -> Bool` — Returns true when the status word is `0x9000` (normal completion).
+- `pub const ATR_TS_DIRECT: U8` — Direct convention initial character (`TS = 0x3B`).
+- `pub const ATR_TS_INVERSE: U8` — Inverse convention initial character (`TS = 0x3F`).
+- `pub const MAX_ATR_BYTES: I64` — Maximum ISO 7816-3 ATR length in bytes (including TS, T0, interface, historical, and TCK).
+- `pub enum AtrConvention { Direct Inverse }` — Bit-coding convention signaled by the ATR initial character `TS`.
+- `pub fun AtrConvention.Eq(self, other: AtrConvention) -> Bool` — Returns true when both conventions match.
+- `pub fun AtrConvention.ToString(self) -> String` — Returns the convention label.
+- `pub struct AtrInterfaceBytes { pub level: I64 pub ta: Option[U8] pub tb: Option[U8] pub tc: Option[U8] pub td: Option[U8] pub protocol: Option[U8] }` — One level (`i = 1, 2, ...`) of ISO 7816-3 interface bytes (`TAi`, `TBi`, `TCi`, `TDi`).
+- `pub struct Atr { pub raw: List[U8] pub convention: AtrConvention pub t0: U8 pub interfaceBytes: List[AtrInterfaceBytes] pub protocols: List[U8] pub historicalBytes: List[U8] pub tck: Option[U8] }` — Parsed and validated ISO 7816-3 Answer-To-Reset (ATR).
+- `pub fun Atr.SupportsProtocol(self, proto: U8) -> Bool` — Returns true if transmission protocol `proto` (e.g. `0` for T=0, `1` for T=1) is supported.
+- `pub fun Atr.SupportsT0(self) -> Bool` — Returns true when the ATR advertises support for `T=0`.
+- `pub fun Atr.SupportsT1(self) -> Bool` — Returns true when the ATR advertises support for `T=1`.
+- `pub fun Atr.ToHex(self) -> String` — Returns the uppercase hexadecimal string of the raw ATR bytes.
+- `pub fun ParseAtr(raw: Slice[U8]) -> Result[Atr,CardError]` — Strictly parses an ISO 7816-3 ATR byte slice and verifies TCK XOR checksum when required.
+- `pub fun ComputeAtrTck(atrWithoutTck: Slice[U8]) -> Result[U8,CardError]` — Computes the ISO 7816-3 TCK checksum byte for an ATR prefix starting at `TS` (excludes `TS` from XOR).
+- `pub const MAX_TLV_DEPTH: I64` — Strict maximum BER-TLV nesting depth to prevent stack/recursion bombs.
+- `pub const MAX_TLV_NODES: I64` — Default maximum total TLV node count per parse call.
+- `pub const MAX_TLV_BYTES: I64` — Default maximum input size in bytes per BER-TLV parse call (1 MiB).
+- `pub struct BerTlvLimits { pub maxDepth: I64 pub maxNodes: I64 pub maxBytes: I64 }` — Resource budgets enforced before descending or allocating during BER-TLV decoding.
+- `pub fun BerTlvLimits.Default() -> BerTlvLimits` — Returns default strict BER-TLV decoding budgets (`depth=16`, `nodes=4096`, `bytes=1 MiB`).
+- `pub enum TagClass { Universal Application ContextSpecific Private }` — ASN.1 / ISO 7816-4 BER-TLV tag class encoded in bits 8..7 of the first tag byte.
+- `pub fun TagClass.Eq(self, other: TagClass) -> Bool` — Returns true when both tag classes match.
+- `pub fun TagClass.ToString(self) -> String` — Returns the canonical name of this tag class.
+- `pub struct TlvNode { pub tag: U64 pub tagBytes: List[U8] pub tagClass: TagClass pub constructed: Bool pub value: List[U8] pub children: List[TlvNode] }` — A decoded or constructed ISO 7816-4 / EMV BER-TLV node.
+- `pub fun EncodeTagBytes(tag: U64) -> Result[List[U8],CardError]` — Encodes a packed ISO 7816-4 / EMV tag integer (1..=4 non-zero big-endian octets) into raw tag bytes.
+- `pub fun TlvNode.Raw(tag: U64, value: List[U8]) -> Result[TlvNode,CardError]` — Builds a raw-value BER-TLV node whose payload is treated as opaque bytes regardless of bit 6
+- `pub fun TlvNode.Primitive(tag: U64, value: List[U8]) -> Result[TlvNode,CardError]` — Builds a primitive BER-TLV node from a packed tag and raw value bytes.
+- `pub fun TlvNode.Constructed(tag: U64, children: List[TlvNode]) -> Result[TlvNode,CardError]` — Builds a constructed BER-TLV node wrapping `children`.
+- `pub fun TlvNode.FindChild(self, tag: U64) -> Option[TlvNode]` — Finds the first direct child matching `tag`.
+- `pub fun TlvNode.FindDescendant(self, tag: U64) -> Option[TlvNode]` — Recursively finds the first descendant (including `self`) matching `tag`.
+- `pub fun FindByTag(nodes: List[TlvNode], tag: U64) -> Option[TlvNode]` — Depth-first search for the first BER-TLV node matching `tag` in `nodes`.
+- `pub fun FindAllByTag(nodes: List[TlvNode], tag: U64) -> List[TlvNode]` — Collects all BER-TLV nodes matching `tag` in depth-first traversal order.
+- `pub fun AppendBerLength(dst: List[U8], length: I64) -> Result[Unit,CardError]` — Appends canonical definite-length BER-TLV length octets to `dst`.
+- `pub fun EncodeBerTlv(node: TlvNode) -> Result[List[U8],CardError]` — Encodes a single `TlvNode` (and any nested children) into definite-length BER-TLV bytes.
+- `pub fun EncodeBerTlvList(nodes: List[TlvNode]) -> Result[List[U8],CardError]` — Encodes a sequence of sibling `TlvNode`s into concatenated definite-length BER-TLV bytes.
+- `pub fun ParseBerTlvFlatWithLimits(data: Slice[U8], limits: BerTlvLimits) -> Result[List[TlvNode],CardError]` — Strictly parses a flat (non-recursive) sequence of BER-TLV objects using custom `limits`.
+- `pub fun ParseBerTlvFlat(data: Slice[U8]) -> Result[List[TlvNode],CardError]` — Strictly parses a flat (non-recursive) sequence of BER-TLV objects using default strict budgets.
+- `pub fun ParseBerTlvWithLimits(data: Slice[U8], limits: BerTlvLimits) -> Result[List[TlvNode],CardError]` — Strictly parses a sequence of BER-TLV objects using custom `limits`.
+- `pub fun ParseBerTlv(data: Slice[U8]) -> Result[List[TlvNode],CardError]` — Strictly parses a sequence of BER-TLV objects using default strict budgets (`MAX_TLV_DEPTH = 16`).
+- `pub fun ParseBerTlvSingle(data: Slice[U8]) -> Result[TlvNode,CardError]` — Strictly parses exactly one top-level BER-TLV object, rejecting empty or trailing sibling data.
+- `pub enum CardErrorKind { InvalidApdu InvalidAtr InvalidTlv LimitExceeded TransportError StatusError PinInvalid PinBlocked Asn1Error Unsupported }` — Classification of smart card protocol, codec, and transport failures.
+- `pub fun CardErrorKind.Eq(self, other: CardErrorKind) -> Bool` — Returns true when both error kinds are identical.
+- `pub fun CardErrorKind.ToString(self) -> String` — Returns a stable lowercase label for this error kind.
+- `pub struct CardError { pub kind: CardErrorKind pub message: String pub sw1: U8 pub sw2: U8 pub retriesRemaining: I64 pub offset: I64 }` — Structured error returned by all fallible operations in `iso7816`.
+- `pub fun CardError.New(kind: CardErrorKind, message: String) -> CardError` — Creates a new `CardError` with the given `kind` and `message`.
+- `pub fun CardError.At(kind: CardErrorKind, message: String, offset: I64) -> CardError` — Creates a new `CardError` annotated with a byte offset.
+- `pub fun CardError.FromStatus(sw1: U8, sw2: U8, message: String) -> CardError` — Creates a `StatusError` carrying the card's ISO 7816-4 SW1/SW2 status word.
+- `pub fun CardError.PinError(retries: I64, sw1: U8, sw2: U8, message: String) -> CardError` — Creates a PIN verification error (`PinBlocked` when `retries <= 0`, otherwise `PinInvalid`).
+- `pub fun CardError.Transport(message: String) -> CardError` — Creates a `TransportError` for underlying reader/transport failures.
+- `pub fun CardError.StatusWordU16(self) -> U16` — Returns the 16-bit status word `(sw1 << 8) | sw2` when present (`0` if not a status error).
+- `pub fun CardError.ToString(self) -> String` — Formats this error with optional byte offset, status word hex, or retry count.
+- `pub enum MockFaultMode { None InfiniteMoreDataLoop EmptyMoreDataChunk InfiniteWrongLeLoop TruncatedResponse TransportFailure }` — Programmable fault-injection mode for testing `CardSession` resilience.
+- `pub struct MockCardTransport { pub atrBytes: List[U8] pub expectedPinPadded: List[U8] pub initialRetries: I64 pub retriesLeft: I64 pub pinVerified: Bool pub pivSelected: Bool pub requirePinForPrintedInfo: Bool pub maxChunkSize: I64 pub triggerWrongLeOnce: Bool pub faultMode: MockFaultMode pub binaryFile: List[U8] pub getDataTag: U16 pub getDataValue: List[U8] pub chuidObject: List[U8] pub printedInfoObject: List[U8] pub authCertObject: List[U8] pub transmittedCount: I64 pub resetCount: I64 /* private fields */ }` — Deterministic mock smart card implementing `CardTransport` with realistic
+- `pub fun DefaultMockPivAtr() -> List[U8]` — Builds a deterministic, valid ISO 7816-3 ATR advertising `T=0` and `T=1` with valid TCK XOR checksum.
+- `pub fun BuildMockPivCertDer(subjectCn: String) -> List[U8]` — Builds a deterministic DER-encoded X.509 v3 PIV authentication test certificate using `asn1`.
+- `pub fun MockCardTransport.NewPivCard() -> MockCardTransport` — Creates a realistic compliant PIV mock card with PIN `"123456"` (padded with `0xFF` to 8 bytes),
+- `pub fun MockCardTransport.Transmit(var self, apdu: Slice[U8]) -> Result[List[U8],CardError]` — Processes a Command APDU against the simulated compliant PIV smart card.
+- `pub fun MockCardTransport.Atr(self) -> Result[List[U8],CardError]` — Returns the mock card's raw ISO 7816-3 ATR bytes.
+- `pub fun MockCardTransport.Reset(var self) -> Result[Unit,CardError]` — Resets mock card session state (clears selection, PIN auth, and pending chaining buffers).
+- `pub const PIV_PIN_REF_APPLICATION: U8` — PIV Application PIN reference (`P2 = 0x80` per NIST SP 800-73-4).
+- `pub const PIV_PIN_REF_GLOBAL: U8` — PIV Global PIN reference (`P2 = 0x00`).
+- `pub const PIV_PIN_PADDED_LEN: I64` — Standard PIV PIN padded length in bytes (8 bytes padded with `0xFF`).
+- `pub const PIV_PIN_PAD_BYTE: U8` — Standard PIV PIN padding byte (`0xFF`).
+- `pub const PIV_OBJ_CERT_CARD_AUTH: U64` — NIST SP 800-73 PIV Data Object Tag IDs (passed inside BER-TLV tag `0x5C`).
+- `pub const PIV_OBJ_CHUID: U64` — NIST SP 800-73 PIV Data Object Tag IDs (passed inside BER-TLV tag `0x5C`).
+- `pub const PIV_OBJ_CERT_AUTH: U64` — NIST SP 800-73 PIV Data Object Tag IDs (passed inside BER-TLV tag `0x5C`).
+- `pub const PIV_OBJ_PRINTED_INFO: U64` — NIST SP 800-73 PIV Data Object Tag IDs (passed inside BER-TLV tag `0x5C`).
+- `pub const PIV_OBJ_CERT_SIGN: U64`
+- `pub const PIV_OBJ_CERT_KEY_MGMT: U64`
+- `pub const PIV_OBJ_DISCOVERY: U64`
+- `pub const PIV_TAG_DATA_OBJECT: U64` — Outer PIV `GET DATA` wrapper BER-TLV tag (`0x53`, Discretionary Data).
+- `pub const PIV_TAG_CERTIFICATE: U64` — Inner PIV certificate BER-TLV tags.
+- `pub const PIV_TAG_CERT_INFO: U64` — Inner PIV certificate BER-TLV tags.
+- `pub const PIV_TAG_ERROR_DETECTION: U64` — Inner PIV certificate BER-TLV tags.
+- `pub const PIV_CHUID_TAG_FASCN: U64` — Inner PIV CHUID BER-TLV tags.
+- `pub const PIV_CHUID_TAG_GUID: U64` — Inner PIV CHUID BER-TLV tags.
+- `pub const PIV_CHUID_TAG_EXPIRATION: U64` — Inner PIV CHUID BER-TLV tags.
+- `pub const PIV_CHUID_TAG_SIGNATURE: U64` — Inner PIV CHUID BER-TLV tags.
+- `pub const PIV_PRINTED_TAG_NAME: U64` — Inner PIV Printed Information BER-TLV tags.
+- `pub const PIV_PRINTED_TAG_AFFILIATION: U64` — Inner PIV Printed Information BER-TLV tags.
+- `pub const PIV_PRINTED_TAG_EXPIRATION: U64` — Inner PIV Printed Information BER-TLV tags.
+- `pub const PIV_PRINTED_TAG_SERIAL: U64` — Inner PIV Printed Information BER-TLV tags.
+- `pub const PIV_PRINTED_TAG_ISSUER: U64`
+- `pub fun PivAid() -> List[U8]` — Returns the official 11-byte NIST SP 800-73 PIV Application Identifier (AID):
+- `pub struct PivChuid { pub fascN: List[U8] pub guid: List[U8] pub guidHex: String pub expirationDate: String pub hasSignature: Bool pub raw: List[U8] }` — Decoded PIV Card Holder Unique Identifier (CHUID, `5FC102`).
+- `pub struct PivPrintedInfo { pub name: String pub employeeAffiliation: String pub expirationDate: String pub agencyCardSerial: String pub issuerIdentification: String pub raw: List[U8] }` — Decoded PIV Printed Information object (`5FC109`).
+- `pub struct PivCertificate { pub objectId: U64 pub certDer: List[U8] pub compressed: Bool pub summary: asn1.X509Summary }` — Decoded PIV X.509 Certificate object (e.g. `5FC105`, `5FC10A`, `5FC10B`, `5FC101`)
+- `pub fun EncodePivTagList(objectId: U64) -> Result[List[U8],CardError]` — Encodes a PIV `GET DATA` (`00 CB 3F FF`) tag-list payload (`5C <len> <objectIdBytes>`).
+- `pub fun UnwrapPivDataObject(raw: Slice[U8]) -> Result[List[U8],CardError]` — Unwraps the outer PIV `0x53` Discretionary Data TLV container.
+- `pub fun ParsePivChuid(raw: Slice[U8]) -> Result[PivChuid,CardError]` — Parses a PIV CHUID object from either a wrapped `0x53` TLV or its inner BER-TLV bytes.
+- `pub fun ParsePivPrintedInfo(raw: Slice[U8]) -> Result[PivPrintedInfo,CardError]` — Parses a PIV Printed Information object from either a wrapped `0x53` TLV or inner BER-TLV bytes.
+- `pub fun ParsePivCertificate(objectId: U64, raw: Slice[U8]) -> Result[PivCertificate,CardError]` — Parses a PIV X.509 Certificate object (`0x53` wrapper containing `0x70` DER cert and optional `0x71` CertInfo),
+- `pub fun CardSession.SelectPiv(var self) -> Result[ResponseApdu,CardError]` — Selects the standard NIST SP 800-73 PIV applet on the card.
+- `pub fun CardSession.VerifyPivPin(var self, pin: Slice[U8]) -> Result[Unit,CardError]` — Verifies the PIV Application PIN (`P2=0x80`) using standard 8-byte `0xFF` padding.
+- `pub fun CardSession.ReadPivObject(var self, objectId: U64) -> Result[List[U8],CardError]` — Reads a raw PIV data object (`00 CB 3F FF 5C <id> 00`) and unwraps the outer `0x53` TLV container.
+- `pub fun CardSession.ReadPivChuid(var self) -> Result[PivChuid,CardError]` — Reads and decodes the public PIV CHUID (`5FC102`) object.
+- `pub fun CardSession.ReadPivPrintedInfo(var self) -> Result[PivPrintedInfo,CardError]` — Reads and decodes the PIV Printed Information (`5FC109`) object.
+- `pub fun CardSession.ReadPivCertificate(var self, objectId: U64) -> Result[PivCertificate,CardError]` — Reads and parses a PIV X.509 certificate object (e.g. `PIV_OBJ_CERT_AUTH`) using `asn1`.
+- `pub const DEFAULT_MAX_CHAIN_CHUNKS: I64` — Default maximum `0x61xx` (`GET RESPONSE`) chaining chunks permitted per command.
+- `pub const DEFAULT_MAX_RESPONSE_BYTES: I64` — Default maximum reassembled response payload size in bytes (256 KiB).
+- `pub const DEFAULT_MAX_LE_RETRIES: I64` — Default maximum `0x6Cxx` (`WrongLe`) retries permitted per command.
+- `pub const MAX_PIN_LEN: I64` — Maximum PIN byte length accepted by `VerifyPin` / `VerifyPinPadded`.
+- `pub struct SessionConfig { pub maxChainChunks: I64 pub maxResponseBytes: I64 pub maxLeRetries: I64 pub useExtendedApdu: Bool }` — Configuration bounds for `CardSession` protocol handling.
+- `pub fun SessionConfig.Default() -> SessionConfig` — Returns default strict session limits.
+- `pub enum PinStatus { Verified RetriesRemaining(I64) Blocked SecurityStatusNotSatisfied }` — Non-destructive PIN verification status returned by `QueryPinStatus`.
+- `pub fun PinStatus.ToString(self) -> String` — Formats the PIN status for diagnostics.
+- `pub fun ZeroizeBytes(buf: List[U8])` — Securely overwrites every byte of a mutable byte list with zero using `std.crypto.Zeroize`.
+- `pub struct CardSession[T] { /* private fields */ }` — High-level ISO 7816-4 card session parameterized over any `CardTransport`.
+- `pub fun CardSession.New(transport: T) -> CardSession[T]` — Wraps `transport` in a `CardSession` with default protocol safety limits.
+- `pub fun CardSession.WithConfig(transport: T, config: SessionConfig) -> CardSession[T]` — Wraps `transport` in a `CardSession` with explicit `SessionConfig` limits.
+- `pub fun CardSession.Config(self) -> SessionConfig` — Returns the active `SessionConfig`.
+- `pub fun CardSession.IntoInner(self) -> T` — Unwraps the session and returns the underlying `CardTransport`.
+- `pub fun CardSession.RawAtr(self) -> Result[List[U8],CardError]` — Returns the raw ATR bytes from the underlying transport.
+- `pub fun CardSession.Atr(self) -> Result[Atr,CardError]` — Fetches and strictly parses the card's ISO 7816-3 ATR.
+- `pub fun CardSession.Reset(var self) -> Result[Unit,CardError]` — Resets the underlying card transport.
+- `pub fun CardSession.TransmitRaw(var self, apdu: Slice[U8]) -> Result[ResponseApdu,CardError]` — Transmits a pre-encoded Command APDU without automatic `0x6Cxx`/`0x61xx` handling.
+- `pub fun CardSession.Transmit(var self, cmd: CommandApdu) -> Result[ResponseApdu,CardError]` — Transmits a `CommandApdu` with automatic bounded `0x6Cxx` (`WrongLe`) retry
+- `pub fun CardSession.SelectByAid(var self, aid: Slice[U8]) -> Result[ResponseApdu,CardError]` — Selects an application / Dedicated File (DF) by ISO 7816-4 AID (`5..=16` bytes).
+- `pub fun CardSession.ReadBinary(var self, offset: I64, length: I64) -> Result[List[U8],CardError]` — Reads `length` bytes from the currently selected transparent Elementary File
+- `pub fun CardSession.GetData(var self, tag: U16, le: I64) -> Result[List[U8],CardError]` — Reads a 2-byte tagged data object using ISO 7816-4 `GET DATA` (`INS=0xCA`).
+- `pub fun CardSession.GetDataObject(var self, p1: U8, p2: U8, tagList: Slice[U8]) -> Result[List[U8],CardError]` — Reads a BER-TLV addressed data object using ISO 7816-4 odd-INS `GET DATA` (`INS=0xCB`).
+- `pub fun CardSession.QueryPinStatus(var self, pinRef: U8) -> Result[PinStatus,CardError]` — Queries PIN verification status without presenting a PIN (Case 1 `VERIFY` `00 20 00 pinRef`).
+- `pub fun CardSession.VerifyPin(var self, pinRef: U8, pin: Slice[U8]) -> Result[Unit,CardError]` — Performs compliant authorized ISO 7816-4 PIN verification (`INS=0x20`).
+- `pub fun CardSession.VerifyPinPadded(var self, pinRef: U8, pin: Slice[U8], padLen: I64, padByte: U8) -> Result[Unit,CardError]` — Pads `pin` to `padLen` bytes with `padByte` (e.g., PIV 8-byte `0xFF` padding),
+- `pub trait CardTransport { fun Transmit(var self, apdu: Slice[U8]) -> Result[List[U8],CardError] fun Atr(self) -> Result[List[U8],CardError] fun Reset(var self) -> Result[Unit,CardError] }` — Transport abstraction for exchanging ISO 7816-4 APDUs with a smart card.
+
