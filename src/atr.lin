@@ -66,6 +66,7 @@ pub struct Atr {
 
 def Atr {
 	/// Returns true if transmission protocol `proto` (e.g. `0` for T=0, `1` for T=1) is supported.
+	@Inline
 	pub fun SupportsProtocol(self, proto: U8) -> Bool {
 		var i: I64 = 0
 		for i < self.protocols.Len() {
@@ -129,8 +130,9 @@ pub fun ParseAtr(raw: Slice[U8]) -> Atr ! CardError {
 	var y: U8 = (t0 >> 4u8) & 0x0Fu8
 	var pos: I64 = 2
 	var level: I64 = 1
-	let ifaces: List[AtrInterfaceBytes] = []
-	let protos: List[U8] = []
+	let ifaces = List[AtrInterfaceBytes].WithCapacity(if y == 0u8 { 0 } else { 4 })
+	let protos = List[U8].WithCapacity(2)
+	var protoMask: U32 = 0u32
 	var needsTck = false
 
 	for y != 0u8 {
@@ -180,8 +182,12 @@ pub fun ParseAtr(raw: Slice[U8]) -> Atr ! CardError {
 				needsTck = true
 			}
 			// Protocol 15 (0x0F) in TD2+ indicates global interface parameters rather than a transmission protocol.
-			if p != 15u8 && !ContainsProto(protos, p) {
-				protos.Push(p)
+			if p != 15u8 {
+				let bit = 1u32 << (p as U32)
+				if (protoMask & bit) == 0u32 {
+					protoMask |= bit
+					protos.Push(p)
+				}
 			}
 		}
 		ifaces.Push(AtrInterfaceBytes{
@@ -206,7 +212,7 @@ pub fun ParseAtr(raw: Slice[U8]) -> Atr ! CardError {
 	}
 	let hist = List[U8].WithCapacity(histLen)
 	if histLen > 0 {
-		bytes.AppendSlice(hist, raw[pos..pos + histLen])
+		hist.AppendSlice(raw[pos..pos + histLen])
 	}
 	pos += histLen
 
@@ -237,7 +243,7 @@ pub fun ParseAtr(raw: Slice[U8]) -> Atr ! CardError {
 	}
 
 	let rawCopy = List[U8].WithCapacity(n)
-	bytes.AppendSlice(rawCopy, raw)
+	rawCopy.AppendSlice(raw)
 	.Ok(Atr{
 		raw: rawCopy
 		convention: conv

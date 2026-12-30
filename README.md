@@ -4,10 +4,10 @@ English | [简体中文](README.zh-CN.md)
 
 Pure-Lin, strictly compliant ISO 7816-3/4 smart card protocol core library providing the APDU codec, ATR parser, BER-TLV codec, dependency-inversion `CardTransport` trait (for OS reader backends such as PC/SC), high-level `CardSession` with bounded chaining/retry and zeroized PIN verification, and a NIST SP 800-73 PIV public object reader.
 
-- Requires **Lin `>=0.22.0`** ([`github.com/linlang-dev/lin`](https://github.com/linlang-dev/lin))
+- Requires **Lin `>=0.22.0-rc.1`** ([`github.com/linlang-dev/lin`](https://github.com/linlang-dev/lin))
 - Pure Lin: zero `unsafe`, zero `std.ffi`, zero `@Extern`/`@Link`
 - Reuses `lin-community/asn1` (X.509 certificate parsing) and `lin-community/bytes` (big-endian, hex, UTF-8, slice utilities)
-- Cross-target clean: `native`, `x86_64-linux`, `wasm32-wasi`, and `js-none`
+- Cross-target clean: `native`, `x86_64-linux`, `x86_64-windows`, `wasm32-wasi`, and `js-none`
 
 ## Compliance & Authorized Scope
 
@@ -27,7 +27,7 @@ Add `iso7816` to `lin.toml`:
 
 ```toml
 [dependencies]
-"lin-community/iso7816" = "0.1.0"
+"lin-community/iso7816" = "^0.1.2"
 ```
 
 ## Quick Start
@@ -109,13 +109,13 @@ pub trait CardTransport {
 
 ## Performance Baselines
 
-Measured with `lin bench --no-cache --opt speed --samples 3 --time 150ms` (`lin 0.22.0-dev`, `aarch64-macos`):
+Measured with `lin bench --opt speed --samples 5 --time 200ms .` (`Lin 0.22.0-rc.1`, `aarch64-macos`):
 
-| Benchmark | Median | +/- | Mean | Throughput | B/op | allocs/op |
+| Benchmark | Before (`0.1.1`) | After (`0.1.2`) | Speedup | Throughput | B/op | allocs/op |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `BenchApduEncodeDecode` | 632.5 ns | 3.5% | 634.9 ns | - | 276 B | 4 |
-| `BenchAtrParse` | 995.8 ns | 1.8% | 1.0 us | 9.6 MB/s | 388 B | 8 |
-| `BenchBerTlvParse` | 4.0 us | 0.8% | 4.0 us | 92.7 MB/s | 2.5 KB | 34 |
+| `BenchApduEncodeDecode` | 707.6 ns (4a) | 544.6 ns (3a) | 1.30x | - | 276 B | 3 |
+| `BenchAtrParse` | 1.2 us (8a) | 965.1 ns (8a) | 1.24x | 9.9 MB/s | 389 B | 8 |
+| `BenchBerTlvParse` | 4.9 us (34a) | 3.7 us (29a) | 1.32x | 98.8 MB/s | 2.4 KB | 29 |
 
 ## Verification
 

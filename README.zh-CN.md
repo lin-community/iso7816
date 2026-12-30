@@ -4,10 +4,10 @@
 
 纯 Lin、严格合规的 ISO 7816-3/4 智能卡协议核心库，提供 APDU 编解码器、ATR 解析器、BER-TLV 编解码器、面向操作系统读卡器后端（如 PC/SC）的依赖倒置 `CardTransport` 抽象、具备有界分片续传/自动重试与 PIN 缓冲清零的高层 `CardSession`，以及 NIST SP 800-73 PIV 公开对象读取器。
 
-- 最低要求：**Lin `>=0.22.0`**（[`github.com/linlang-dev/lin`](https://github.com/linlang-dev/lin)）
+- 最低要求：**Lin `>=0.22.0-rc.1`**（[`github.com/linlang-dev/lin`](https://github.com/linlang-dev/lin)）
 - 纯 Lin 实现：零 `unsafe`、零 `std.ffi`、零 `@Extern`/`@Link`
 - 直接复用 `lin-community/asn1`（X.509 证书解析）与 `lin-community/bytes`（大端整数、Hex、UTF-8 与字节切片工具）
-- 全目标通过校验：`native`、`x86_64-linux`、`wasm32-wasi`、`js-none`
+- 全目标通过校验：`native`、`x86_64-linux`、`x86_64-windows`、`wasm32-wasi`、`js-none`
 
 ## 合规与授权范围声明
 
@@ -27,7 +27,7 @@
 
 ```toml
 [dependencies]
-"lin-community/iso7816" = "0.1.0"
+"lin-community/iso7816" = "^0.1.2"
 ```
 
 ## 快速上手
@@ -109,13 +109,13 @@ pub trait CardTransport {
 
 ## 性能基准
 
-在 `lin bench --no-cache --opt speed --samples 3 --time 150ms`（`lin 0.22.0-dev`，`aarch64-macos`）下实测：
+在 `lin bench --opt speed --samples 5 --time 200ms .`（`Lin 0.22.0-rc.1`，`aarch64-macos`）下实测：
 
-| 基准测试 | Median | +/- | Mean | 吞吐量 | B/op | allocs/op |
+| 基准测试 | 优化前（`0.1.1`） | 优化后（`0.1.2`） | 加速比 | 吞吐量 | B/op | allocs/op |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `BenchApduEncodeDecode` | 632.5 ns | 3.5% | 634.9 ns | - | 276 B | 4 |
-| `BenchAtrParse` | 995.8 ns | 1.8% | 1.0 us | 9.6 MB/s | 388 B | 8 |
-| `BenchBerTlvParse` | 4.0 us | 0.8% | 4.0 us | 92.7 MB/s | 2.5 KB | 34 |
+| `BenchApduEncodeDecode` | 707.6 ns (4a) | 544.6 ns (3a) | 1.30x | - | 276 B | 3 |
+| `BenchAtrParse` | 1.2 us (8a) | 965.1 ns (8a) | 1.24x | 9.9 MB/s | 389 B | 8 |
+| `BenchBerTlvParse` | 4.9 us (34a) | 3.7 us (29a) | 1.32x | 98.8 MB/s | 2.4 KB | 29 |
 
 ## 验证命令
 

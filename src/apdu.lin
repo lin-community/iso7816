@@ -152,6 +152,7 @@ def CommandApdu {
 	}
 
 	/// Validates field bounds and returns the ISO 7816-4 APDU case.
+	@Inline
 	pub fun Case(self) -> ApduCase ! CardError {
 		let lc = self.data.Len()
 		if lc < 0 || lc > MAX_EXTENDED_LC {
@@ -193,20 +194,47 @@ def CommandApdu {
 
 	/// Encodes this Command APDU into ISO 7816-4 wire bytes.
 	pub fun Encode(self) -> List[U8] ! CardError {
-		let apduCase = try self.Case()
 		let lc = self.data.Len()
-		let leVal = match self.le {
-			.Some(v) => v
-			.None => 0
+		if lc < 0 || lc > MAX_EXTENDED_LC {
+			return .Err(CardError.New(.InvalidApdu, "command data length exceeds 65535 bytes"))
 		}
-		let out = List[U8].WithCapacity(9 + lc)
-		out.Push(self.cla)
-		out.Push(self.ins)
-		out.Push(self.p1)
-		out.Push(self.p2)
-		match apduCase {
-			.Case1 => {}
-			.Case2S => {
+		var hasLe = false
+		var leVal: I64 = 0
+		match self.le {
+			.Some(v) => {
+				if v <= 0 || v > MAX_EXTENDED_LE {
+					return .Err(CardError.New(.InvalidApdu, "Le must be in 1..=65536, got " + v.ToString()))
+				}
+				hasLe = true
+				leVal = v
+			}
+			.None => {}
+		}
+		if lc == 0 && !hasLe {
+			let out = List[U8].WithCapacity(4)
+			let hdr: Array[U8, 4] = [self.cla, self.ins, self.p1, self.p2]
+			out.AppendSlice(hdr.AsSlice())
+			return .Ok(out)
+		}
+		let useExt = self.extended || lc > MAX_SHORT_LC || (hasLe && leVal > MAX_SHORT_LE)
+		if !useExt {
+			if lc == 0 {
+				let leByte: U8 = if leVal == MAX_SHORT_LE {
+					0x00u8
+				} else {
+					leVal as U8
+				}
+				let out = List[U8].WithCapacity(5)
+				let hdr: Array[U8, 5] = [self.cla, self.ins, self.p1, self.p2, leByte]
+				out.AppendSlice(hdr.AsSlice())
+				return .Ok(out)
+			}
+			let total = if hasLe { 6 + lc } else { 5 + lc }
+			let out = List[U8].WithCapacity(total)
+			let hdr: Array[U8, 5] = [self.cla, self.ins, self.p1, self.p2, lc as U8]
+			out.AppendSlice(hdr.AsSlice())
+			out.AppendSlice(self.data.AsSlice())
+			if hasLe {
 				let leByte: U8 = if leVal == MAX_SHORT_LE {
 					0x00u8
 				} else {
@@ -214,45 +242,39 @@ def CommandApdu {
 				}
 				out.Push(leByte)
 			}
-			.Case3S => {
-				out.Push(lc as U8)
-				bytes.AppendList(out, self.data)
+			return .Ok(out)
+		}
+		if lc == 0 {
+			let le16: U16 = if leVal == MAX_EXTENDED_LE {
+				0u16
+			} else {
+				leVal as U16
 			}
-			.Case4S => {
-				out.Push(lc as U8)
-				bytes.AppendList(out, self.data)
-				let leByte: U8 = if leVal == MAX_SHORT_LE {
-					0x00u8
-				} else {
-					leVal as U8
-				}
-				out.Push(leByte)
+			let out = List[U8].WithCapacity(7)
+			let hdr: Array[U8, 7] = [
+				self.cla, self.ins, self.p1, self.p2, 0x00u8, ((le16 >> 8u16) & 0xFFu16) as U8,
+				(le16 & 0xFFu16) as U8,
+			]
+			out.AppendSlice(hdr.AsSlice())
+			return .Ok(out)
+		}
+		let lc16 = lc as U16
+		let total = if hasLe { 9 + lc } else { 7 + lc }
+		let out = List[U8].WithCapacity(total)
+		let hdr: Array[U8, 7] = [
+			self.cla, self.ins, self.p1, self.p2, 0x00u8, ((lc16 >> 8u16) & 0xFFu16) as U8,
+			(lc16 & 0xFFu16) as U8,
+		]
+		out.AppendSlice(hdr.AsSlice())
+		out.AppendSlice(self.data.AsSlice())
+		if hasLe {
+			let le16: U16 = if leVal == MAX_EXTENDED_LE {
+				0u16
+			} else {
+				leVal as U16
 			}
-			.Case2E => {
-				out.Push(0x00u8)
-				let le16: U16 = if leVal == MAX_EXTENDED_LE {
-					0u16
-				} else {
-					leVal as U16
-				}
-				bytes.AppendU16Be(out, le16)
-			}
-			.Case3E => {
-				out.Push(0x00u8)
-				bytes.AppendU16Be(out, lc as U16)
-				bytes.AppendList(out, self.data)
-			}
-			.Case4E => {
-				out.Push(0x00u8)
-				bytes.AppendU16Be(out, lc as U16)
-				bytes.AppendList(out, self.data)
-				let le16: U16 = if leVal == MAX_EXTENDED_LE {
-					0u16
-				} else {
-					leVal as U16
-				}
-				bytes.AppendU16Be(out, le16)
-			}
+			let tail: Array[U8, 2] = [((le16 >> 8u16) & 0xFFu16) as U8, (le16 & 0xFFu16) as U8]
+			out.AppendSlice(tail.AsSlice())
 		}
 		.Ok(out)
 	}
@@ -301,7 +323,7 @@ def CommandApdu {
 			let lc = b4 as I64
 			if n == 5 + lc {
 				let payload = List[U8].WithCapacity(lc)
-				bytes.AppendSlice(payload, raw[5..n])
+				payload.AppendSlice(raw[5..n])
 				return .Ok(CommandApdu{
 					cla: cla
 					ins: ins
@@ -314,7 +336,7 @@ def CommandApdu {
 			}
 			if n == 6 + lc {
 				let payload = List[U8].WithCapacity(lc)
-				bytes.AppendSlice(payload, raw[5..5 + lc])
+				payload.AppendSlice(raw[5..5 + lc])
 				let leByte = raw[5 + lc] as I64
 				let leVal = if leByte == 0 { MAX_SHORT_LE } else { leByte }
 				return .Ok(CommandApdu{
@@ -334,12 +356,7 @@ def CommandApdu {
 			return .Err(CardError.At(.InvalidApdu, "truncated extended APDU header (6 bytes)", 4))
 		}
 		if n == 7 {
-			let le16 = match bytes.ReadU16BeSlice(raw, 5) {
-				.Ok(v) => v as I64
-				.Err(e) => {
-					return .Err(CardError.At(.InvalidApdu, e.ToString(), 5))
-				}
-			}
+			let le16 = ((raw[5] as I64) << 8) | (raw[6] as I64)
 			let leVal = if le16 == 0 { MAX_EXTENDED_LE } else { le16 }
 			return .Ok(CommandApdu{
 				cla: cla
@@ -351,18 +368,13 @@ def CommandApdu {
 				extended: true
 			})
 		}
-		let lc16 = match bytes.ReadU16BeSlice(raw, 5) {
-			.Ok(v) => v as I64
-			.Err(e) => {
-				return .Err(CardError.At(.InvalidApdu, e.ToString(), 5))
-			}
-		}
+		let lc16 = ((raw[5] as I64) << 8) | (raw[6] as I64)
 		if lc16 == 0 {
 			return .Err(CardError.At(.InvalidApdu, "extended APDU Lc cannot be zero when command data is present", 5))
 		}
 		if n == 7 + lc16 {
 			let payload = List[U8].WithCapacity(lc16)
-			bytes.AppendSlice(payload, raw[7..n])
+			payload.AppendSlice(raw[7..n])
 			return .Ok(CommandApdu{
 				cla: cla
 				ins: ins
@@ -375,13 +387,9 @@ def CommandApdu {
 		}
 		if n == 9 + lc16 {
 			let payload = List[U8].WithCapacity(lc16)
-			bytes.AppendSlice(payload, raw[7..7 + lc16])
-			let le16 = match bytes.ReadU16BeSlice(raw, 7 + lc16) {
-				.Ok(v) => v as I64
-				.Err(e) => {
-					return .Err(CardError.At(.InvalidApdu, e.ToString(), 7 + lc16))
-				}
-			}
+			payload.AppendSlice(raw[7..7 + lc16])
+			let leOff = 7 + lc16
+			let le16 = ((raw[leOff] as I64) << 8) | (raw[leOff + 1] as I64)
 			let leVal = if le16 == 0 { MAX_EXTENDED_LE } else { le16 }
 			return .Ok(CommandApdu{
 				cla: cla
@@ -544,6 +552,7 @@ def ResponseApdu {
 	}
 
 	/// Decodes a raw Response APDU byte slice (minimum 2 bytes for SW1/SW2).
+	@Inline
 	pub fun Decode(raw: Slice[U8]) -> ResponseApdu ! CardError {
 		let n = raw.Len()
 		if n < 2 {
@@ -552,31 +561,35 @@ def ResponseApdu {
 		let payloadLen = n - 2
 		let payload = List[U8].WithCapacity(payloadLen)
 		if payloadLen > 0 {
-			bytes.AppendSlice(payload, raw[0..payloadLen])
+			payload.AppendSlice(raw[0..payloadLen])
 		}
 		.Ok(ResponseApdu{ data: payload; sw1: raw[n - 2]; sw2: raw[n - 1] })
 	}
 
 	/// Encodes this Response APDU back into wire bytes (`data || SW1 || SW2`).
+	@Inline
 	pub fun Encode(self) -> List[U8] {
 		let out = List[U8].WithCapacity(self.data.Len() + 2)
-		bytes.AppendList(out, self.data)
-		out.Push(self.sw1)
-		out.Push(self.sw2)
+		out.AppendSlice(self.data.AsSlice())
+		let sw: Array[U8, 2] = [self.sw1, self.sw2]
+		out.AppendSlice(sw.AsSlice())
 		out
 	}
 
 	/// Returns the 16-bit status word `(sw1 << 8) | sw2`.
+	@Inline
 	pub fun Sw(self) -> U16 {
 		((self.sw1 as U16) << 8u16) | (self.sw2 as U16)
 	}
 
 	/// Classifies the response status word.
+	@Inline
 	pub fun Status(self) -> StatusWord {
 		ClassifyStatusWord(self.sw1, self.sw2)
 	}
 
 	/// Returns true when the status word is `0x9000` (normal completion).
+	@Inline
 	pub fun IsOk(self) -> Bool {
 		self.sw1 == 0x90u8 && self.sw2 == 0x00u8
 	}

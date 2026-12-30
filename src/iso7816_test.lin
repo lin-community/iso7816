@@ -498,6 +498,7 @@ fun TestPinBlockingAndZeroizeBytes(t: ^testing.Test) {
 	}
 }
 
+@When(BuildTarget.HAS_THREADS)
 @Test
 fun TestConcurrentSessionsRaceSafety(t: ^testing.Test) {
 	let gate = Channel[I64].New(4)
