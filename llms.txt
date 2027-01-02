@@ -1,4 +1,4 @@
-# Lin Programming Language — LLM Reference (lin 0.22.0-rc.1)
+# Lin Programming Language — LLM Reference (lin 0.22.0)
 
 > Auto-generated directly from the compiler's embedded prelude SSOT and source ASTs (`lin doc --format llms`).
 

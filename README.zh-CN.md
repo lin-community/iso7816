@@ -4,7 +4,7 @@
 
 纯 Lin、严格合规的 ISO 7816-3/4 智能卡协议核心库，提供 APDU 编解码器、ATR 解析器、BER-TLV 编解码器、面向操作系统读卡器后端（如 PC/SC）的依赖倒置 `CardTransport` 抽象、具备有界分片续传/自动重试与 PIN 缓冲清零的高层 `CardSession`，以及 NIST SP 800-73 PIV 公开对象读取器。
 
-- 最低要求：**Lin `>=0.22.0-rc.1`**（[`github.com/linlang-dev/lin`](https://github.com/linlang-dev/lin)）
+- 最低要求：**Lin `>=0.22.0`**（[`github.com/linlang-dev/lin`](https://github.com/linlang-dev/lin)）
 - 纯 Lin 实现：零 `unsafe`、零 `std.ffi`、零 `@Extern`/`@Link`
 - 直接复用 `lin-community/asn1`（X.509 证书解析）与 `lin-community/bytes`（大端整数、Hex、UTF-8 与字节切片工具）
 - 全目标通过校验：`native`、`x86_64-linux`、`x86_64-windows`、`wasm32-wasi`、`js-none`
@@ -27,7 +27,7 @@
 
 ```toml
 [dependencies]
-"lin-community/iso7816" = "^0.1.2"
+"lin-community/iso7816" = "^0.1.4"
 ```
 
 ## 快速上手
@@ -95,7 +95,7 @@ pub trait CardTransport {
 | `transport.lin` | `CardTransport` 依赖倒置契约（`Transmit`、`Atr`、`Reset`） |
 | `apdu.lin` | `ApduCase`（`Case1`..`Case4E`）、`CommandApdu`（`New`、`WithData`、`WithLe`、`WithDataAndLe`、`Case`、`Encode`、`Decode`）、`ResponseApdu`（`Decode`、`Encode`、`Sw`、`Status`、`IsOk`）、`StatusWord`、`ClassifyStatusWord`、`INS_*` |
 | `atr.lin` | `AtrConvention`（`Direct`、`Inverse`）、`AtrInterfaceBytes`、`Atr`（`SupportsProtocol`、`SupportsT0`、`SupportsT1`、`ToHex`）、`ParseAtr`、`ComputeAtrTck` |
-| `ber_tlv.lin` | `MAX_TLV_DEPTH`（`16`）、`MAX_TLV_NODES`、`BerTlvLimits`、`TagClass`、`TlvNode`（`Primitive`、`Constructed`、`Raw`、`FindChild`、`FindDescendant`）、`ParseBerTlv`、`ParseBerTlvWithLimits`、`ParseBerTlvSingle`、`ParseBerTlvFlat`、`EncodeBerTlv`、`EncodeBerTlvList`、`FindByTag`、`FindAllByTag` |
+| `ber_tlv.lin` / `ber_tlv_parse.lin` | `MAX_TLV_DEPTH`（`16`）、`MAX_TLV_NODES`、`BerTlvLimits`、`TagClass`、`TlvNode`（`Primitive`、`Constructed`、`Raw`、`FindChild`、`FindDescendant`）、`ParseBerTlv`、`ParseBerTlvWithLimits`、`ParseBerTlvSingle`、`ParseBerTlvFlat`、`EncodeBerTlv`、`EncodeBerTlvList`、`FindByTag`、`FindAllByTag` |
 | `session.lin` | `SessionConfig`、`PinStatus`、`ZeroizeBytes`、`CardSession[T]`（`Atr`、`RawAtr`、`Reset`、`TransmitRaw`、`Transmit`、`SelectByAid`、`ReadBinary`、`GetData`、`GetDataObject`、`QueryPinStatus`、`VerifyPin`、`VerifyPinPadded`） |
 | `piv.lin` | `PivAid`、`PIV_OBJ_*`、`PIV_PIN_REF_*`、`PivChuid`、`PivPrintedInfo`、`PivCertificate`、`ParsePivChuid`、`ParsePivPrintedInfo`、`ParsePivCertificate`、`CardSession[T]` PIV 方法（`SelectPiv`、`VerifyPivPin`、`ReadPivObject`、`ReadPivChuid`、`ReadPivPrintedInfo`、`ReadPivCertificate`） |
 | `mock.lin` | `MockFaultMode`、`MockCardTransport`（`NewPivCard`）、`DefaultMockPivAtr`、`BuildMockPivCertDer` |
@@ -109,13 +109,13 @@ pub trait CardTransport {
 
 ## 性能基准
 
-在 `lin bench --opt speed --samples 5 --time 200ms .`（`Lin 0.22.0-rc.1`，`aarch64-macos`）下实测：
+在 `lin bench --opt speed --samples 5 --time 150ms .`（`Lin 0.22.0`，`aarch64-macos`）下实测：
 
-| 基准测试 | 优化前（`0.1.1`） | 优化后（`0.1.2`） | 加速比 | 吞吐量 | B/op | allocs/op |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `BenchApduEncodeDecode` | 707.6 ns (4a) | 544.6 ns (3a) | 1.30x | - | 276 B | 3 |
-| `BenchAtrParse` | 1.2 us (8a) | 965.1 ns (8a) | 1.24x | 9.9 MB/s | 389 B | 8 |
-| `BenchBerTlvParse` | 4.9 us (34a) | 3.7 us (29a) | 1.32x | 98.8 MB/s | 2.4 KB | 29 |
+| 基准测试 | 中位数 | 吞吐量 | B/op | allocs/op |
+| --- | ---: | ---: | ---: | ---: |
+| `BenchApduEncodeDecode` | 534.2 ns | - | 277 B | 4 |
+| `BenchAtrParse` | 941.4 ns | 10.1 MB/s | 389 B | 8 |
+| `BenchBerTlvParse` | 3.6 us | 101.4 MB/s | 2.4 KB | 29 |
 
 ## 验证命令
 

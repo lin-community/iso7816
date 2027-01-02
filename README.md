@@ -4,7 +4,7 @@ English | [简体中文](README.zh-CN.md)
 
 Pure-Lin, strictly compliant ISO 7816-3/4 smart card protocol core library providing the APDU codec, ATR parser, BER-TLV codec, dependency-inversion `CardTransport` trait (for OS reader backends such as PC/SC), high-level `CardSession` with bounded chaining/retry and zeroized PIN verification, and a NIST SP 800-73 PIV public object reader.
 
-- Requires **Lin `>=0.22.0-rc.1`** ([`github.com/linlang-dev/lin`](https://github.com/linlang-dev/lin))
+- Requires **Lin `>=0.22.0`** ([`github.com/linlang-dev/lin`](https://github.com/linlang-dev/lin))
 - Pure Lin: zero `unsafe`, zero `std.ffi`, zero `@Extern`/`@Link`
 - Reuses `lin-community/asn1` (X.509 certificate parsing) and `lin-community/bytes` (big-endian, hex, UTF-8, slice utilities)
 - Cross-target clean: `native`, `x86_64-linux`, `x86_64-windows`, `wasm32-wasi`, and `js-none`
@@ -27,7 +27,7 @@ Add `iso7816` to `lin.toml`:
 
 ```toml
 [dependencies]
-"lin-community/iso7816" = "^0.1.2"
+"lin-community/iso7816" = "^0.1.4"
 ```
 
 ## Quick Start
@@ -95,7 +95,7 @@ pub trait CardTransport {
 | `transport.lin` | `CardTransport` DIP trait (`Transmit`, `Atr`, `Reset`) |
 | `apdu.lin` | `ApduCase` (`Case1`..`Case4E`), `CommandApdu` (`New`, `WithData`, `WithLe`, `WithDataAndLe`, `Case`, `Encode`, `Decode`), `ResponseApdu` (`Decode`, `Encode`, `Sw`, `Status`, `IsOk`), `StatusWord`, `ClassifyStatusWord`, `INS_*` |
 | `atr.lin` | `AtrConvention` (`Direct`, `Inverse`), `AtrInterfaceBytes`, `Atr` (`SupportsProtocol`, `SupportsT0`, `SupportsT1`, `ToHex`), `ParseAtr`, `ComputeAtrTck` |
-| `ber_tlv.lin` | `MAX_TLV_DEPTH` (`16`), `MAX_TLV_NODES`, `BerTlvLimits`, `TagClass`, `TlvNode` (`Primitive`, `Constructed`, `Raw`, `FindChild`, `FindDescendant`), `ParseBerTlv`, `ParseBerTlvWithLimits`, `ParseBerTlvSingle`, `ParseBerTlvFlat`, `EncodeBerTlv`, `EncodeBerTlvList`, `FindByTag`, `FindAllByTag` |
+| `ber_tlv.lin` / `ber_tlv_parse.lin` | `MAX_TLV_DEPTH` (`16`), `MAX_TLV_NODES`, `BerTlvLimits`, `TagClass`, `TlvNode` (`Primitive`, `Constructed`, `Raw`, `FindChild`, `FindDescendant`), `ParseBerTlv`, `ParseBerTlvWithLimits`, `ParseBerTlvSingle`, `ParseBerTlvFlat`, `EncodeBerTlv`, `EncodeBerTlvList`, `FindByTag`, `FindAllByTag` |
 | `session.lin` | `SessionConfig`, `PinStatus`, `ZeroizeBytes`, `CardSession[T]` (`Atr`, `RawAtr`, `Reset`, `TransmitRaw`, `Transmit`, `SelectByAid`, `ReadBinary`, `GetData`, `GetDataObject`, `QueryPinStatus`, `VerifyPin`, `VerifyPinPadded`) |
 | `piv.lin` | `PivAid`, `PIV_OBJ_*`, `PIV_PIN_REF_*`, `PivChuid`, `PivPrintedInfo`, `PivCertificate`, `ParsePivChuid`, `ParsePivPrintedInfo`, `ParsePivCertificate`, `CardSession[T]` PIV methods (`SelectPiv`, `VerifyPivPin`, `ReadPivObject`, `ReadPivChuid`, `ReadPivPrintedInfo`, `ReadPivCertificate`) |
 | `mock.lin` | `MockFaultMode`, `MockCardTransport` (`NewPivCard`), `DefaultMockPivAtr`, `BuildMockPivCertDer` |
@@ -109,13 +109,13 @@ pub trait CardTransport {
 
 ## Performance Baselines
 
-Measured with `lin bench --opt speed --samples 5 --time 200ms .` (`Lin 0.22.0-rc.1`, `aarch64-macos`):
+Measured with `lin bench --opt speed --samples 5 --time 150ms .` (`Lin 0.22.0`, `aarch64-macos`):
 
-| Benchmark | Before (`0.1.1`) | After (`0.1.2`) | Speedup | Throughput | B/op | allocs/op |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `BenchApduEncodeDecode` | 707.6 ns (4a) | 544.6 ns (3a) | 1.30x | - | 276 B | 3 |
-| `BenchAtrParse` | 1.2 us (8a) | 965.1 ns (8a) | 1.24x | 9.9 MB/s | 389 B | 8 |
-| `BenchBerTlvParse` | 4.9 us (34a) | 3.7 us (29a) | 1.32x | 98.8 MB/s | 2.4 KB | 29 |
+| Benchmark | Median | Throughput | B/op | allocs/op |
+| --- | ---: | ---: | ---: | ---: |
+| `BenchApduEncodeDecode` | 534.2 ns | - | 277 B | 4 |
+| `BenchAtrParse` | 941.4 ns | 10.1 MB/s | 389 B | 8 |
+| `BenchBerTlvParse` | 3.6 us | 101.4 MB/s | 2.4 KB | 29 |
 
 ## Verification
 
